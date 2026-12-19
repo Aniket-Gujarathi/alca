@@ -164,7 +164,7 @@ This is the cheapest test of the core mechanism. Do it before building any adapt
 1. **DFA:** a fixed random `B ∈ R^{d_out × d_l}` with entries N(0, 1/d_out), giving `δ̂ = e B`. Not fit; this is the floor. Its magnitude is arbitrary, so the per-predictor best-η one-step comparison is the fair one. [§7 #11]
 2. **Linear ridge:** `B = (EᵀE + λI)⁻¹ Eᵀ D` with `E ∈ R^{n_p × d_out}` and `D ∈ R^{n_p × d_l}`, giving `δ̂ = e B`. Choose λ by a held-out split. Note: with d_out = 1 this is a fixed direction scaled by e. That is expected and is a result, not a bug.
 3. **Gated-linear (h-conditioned, cheap):** `δ̂ = (e B) ⊙ m_φ(h_l)`, with `m_φ` = a small MLP from h_l to sigmoid gates in R^{d_l}. B is initialized at the ridge solution and trained jointly with φ; m_φ is sized under the same 25% FLOP cap as predictor 4. [§7 #10]
-4. **MLP-conditioned:** `δ̂ = M_φ([h_l, e])`, a small MLP. Size its hidden layer so its forward FLOPs are ≤ 25% of the downstream backward FLOPs from layer l. Report the ratio. Downstream backward FLOPs from layer l = `Σ_{j=l+1}^{L} 2·d_{j−1}·d_j` per sample (input-gradients only). If the cap admits no hidden unit (always at l = L−1, whose exact credit is just `e·W_L`), the predictor is reported as infeasible at that layer. [§7 #8]
+4. **MLP-conditioned:** `δ̂ = M_φ([h_l, e])`, a small MLP. Size its hidden layer so its forward FLOPs are ≤ 25% of the downstream backward FLOPs from layer l. Report the ratio. Downstream backward FLOPs from layer l = `Σ_{j=l+1}^{L} 2·d_{j−1}·d_j` per sample (input-gradients only). If the cap admits at most one hidden unit, the predictor is reported as **infeasible or degenerate (H ≤ 1)** at that layer. This always happens at l = L−1, whose exact credit is just `e·W_L`. [§7 #8]
 
 Fit predictors 3 and 4 with a loss of `(1 − cos(δ̂, δ)) + β·‖δ̂ − δ‖²/‖δ‖²` (default β = 0.1), using Adam for a fixed number of steps on the probe batch. Report the fitting FLOPs.
 
@@ -184,7 +184,9 @@ Fit predictors 3 and 4 with a loss of `(1 − cos(δ̂, δ)) + β·‖δ̂ − �
 
 Outputs: a table plus plots of cosine vs. layer depth for each predictor, for d_out = 1 vs. 16 and w = 128 vs. 512.
 
-**Gate 1 (report to me, then stop):**
+Also: a probe-size sweep (§7 #29) and break-even counts next to the staleness curves (§7 #30).
+
+**Gate 1 (report to me, then stop).** Report against the pre-registered descriptive criteria (a)–(d) of §7 #31, per config and layer:
 - Does the conditioned predictor's held-out cosine clearly beat linear and DFA at mid and deep layers? Judge on layers l ≤ L−2; layer L−1 is trivial, since linear ridge recovers `e·W_L` exactly. [§7 #8]
 - Is its cost a clear fraction of the downstream backward it replaces?
 - Recommend which E variants (if any) are worth running. Regardless of the outcome, Milestones 4–5 still run arms A, B, C, D, F, because they answer the temporal- and spatial-sparsity questions independently.
@@ -317,7 +319,7 @@ These decisions resolve the issues raised in the M0 review. Sections marked `[§
 5. δ_l is defined with `L_sum`; every update uses `L_mean`. (§3.1)
 6. MSE = mean over samples and output dims of (ŷ−y)²; `L_mean = (d_out/2)·MSE`. All thresholds and reported errors use MSE. (§3.1)
 7. The head has no ReLU, so for l = L, `g_a = e`, unmasked. (§3.2)
-8. Layer L−1 is trivial: its exact credit is `e·W_L`, which linear ridge recovers exactly. Downstream backward FLOPs from l = `Σ_{j=l+1}^{L} 2·d_{j−1}·d_j` per sample (input-gradients only). A predictor whose cap admits no hidden unit is reported as infeasible at that layer. Gate 1 is judged on l ≤ L−2. (§M3)
+8. Layer L−1 is trivial: its exact credit is `e·W_L`, which linear ridge recovers exactly. Downstream backward FLOPs from l = `Σ_{j=l+1}^{L} 2·d_{j−1}·d_j` per sample (input-gradients only). A predictor whose cap admits H ≤ 1 hidden units is reported as infeasible or degenerate (H ≤ 1) at that layer. H = 0 is not fit; H = 1 is fit and labelled degenerate. Gate 1 is judged on l ≤ L−2. (§M3)
 9. **The selection score is arm-specific.** It was fixed, not just flagged.
    - D: the marginal cost of extending the partial backward to cover l, given the selected set, recomputed after each pick.
    - E: predictor inference cost plus local-update cost, with no reach cost.
@@ -369,3 +371,27 @@ These decisions resolve the issues raised in the M0 review. Sections marked `[§
 
 27. **Pretrained checkpoints hold the final weights** (decided after M2), not the best-validation weights. All arms share them. MSE_pre is that checkpoint's pre-shift validation MSE. (§3.4, §M2)
 28. **MSE_post_ref = the reference run's best validation MSE**, not its final one. The minimum over evaluations is slightly optimistic, which makes τ slightly stricter; the final value is also logged. (§3.4)
+
+### F. Milestone 3 additions and Gate 1 criteria (pre-registered before any M3 run)
+29. **Probe-size sweep.** On w512/d16/seed 0 only, repeat the predictor fitting and the credit and gradient metrics with n_p ∈ {256, 1024, 4096}.
+    - Each size uses the same 80/20 fit/held-out split rule.
+    - The probe samples are fresh draws from the `m3_probe` stream and nested: the 256 are the first 256 of the 1024, which are the first 1024 of the 4096.
+    - Purpose: separate data-limited predictors from capacity-limited ones. (§M3)
+30. **Break-even.** For each predictor and layer l, the number of n = 16 local updates whose FLOP savings repay the fitting cost:
+    `N_be = fit_FLOPs / (16 · (downstream_bwd_l − pred_inf_l))`, where the weight-gradient term cancels.
+    - It is infinite if the savings are ≤ 0.
+    - It is reported with fit FLOPs for the chosen lr only and for the full lr grid (including held-out evaluations), next to the staleness curves.
+    - The probe backward that produces the δ targets is not part of `fit_FLOPs` here.
+
+    (§M3)
+31. **Gate 1 criteria (descriptive, pre-registered).**
+    - **Scope:** layers 1–4 (l ≤ L−2) of each config (w, d_out), with metrics averaged over seeds 0 and 1.
+    - Each conditioned predictor (gated-linear and MLP) is judged separately.
+    - **(a) Gradient cosine.** Its median gradient cosine cos(ĝ, g) at n = 16 beats both ridge and DFA by ≥ 0.1.
+    - **(b) Loss reduction.** Its best-η one-step reduction of validation MSE at n = 16 is ≥ 50% of the exact gradient's best-η reduction. Each uses its own best η.
+    - **(c) Efficiency.** Its loss reduction per learning FLOP at n = 16, best η, exceeds the exact gradient's.
+    - **(d) Break-even before going stale.** Its break-even N_be (chosen-lr fit cost) is below its staleness horizon under variant (i).
+      - The horizon is the last measured k ∈ {0, 25, 100, 400} at which the median credit cosine is still ≥ 90% of its k = 0 value. This is a conservative lower bound.
+      - If the cosine never falls below 90%, the horizon is "> 400". Then (d) holds if N_be ≤ 400, and is undetermined otherwise.
+      - (d) is also reported with the full-grid fit cost.
+    - These criteria are descriptive: they summarize the evidence, they are not significance tests. They are fixed before any M3 result exists. (§M3 Gate 1)
