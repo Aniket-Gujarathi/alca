@@ -136,6 +136,21 @@ def make_retention_pairs(cfg: TaskConfig, k: int) -> tuple[torch.Tensor, torch.T
     return x1, x2
 
 
+def fresh_batches(cfg: TaskConfig, teacher: Teacher, name: str, batch_size: int,
+                  chunk_batches: int, device):
+    """Endless fresh (x, y) batches from sub-stream `name`; generated on CPU in chunks of
+    `chunk_batches` batches, then moved to `device`. Used for offline training (M2 pretraining,
+    §3.4 reference run), never by the adaptation arms."""
+    gen = make_generator(cfg.seed, name)
+    while True:
+        x = sample_inputs(chunk_batches * batch_size, cfg, gen)
+        y = teacher_forward(teacher, x)
+        x = x.reshape(chunk_batches, batch_size, -1).to(device)
+        y = y.reshape(chunk_batches, batch_size, -1).to(device)
+        for i in range(chunk_batches):
+            yield x[i], y[i]
+
+
 def fd_response(fn, x1: torch.Tensor, x2: torch.Tensor) -> torch.Tensor:
     return fn(x1) - fn(x2)
 

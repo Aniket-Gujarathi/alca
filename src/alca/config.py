@@ -38,6 +38,17 @@ class ModelConfig:  # §3.1, Milestone 2
 
 
 @dataclass
+class PretrainConfig:  # Milestone 2 (choices from the approved M2 plan)
+    batch_size: int = 256
+    lr: float = 1e-3
+    eval_every: int = 250
+    plateau_window: int = 2000    # stop if val MSE improved < plateau_tol (relative) over this many steps
+    plateau_tol: float = 0.01
+    max_steps: int = 30_000
+    chunk_batches: int = 100      # batches generated per CPU chunk
+
+
+@dataclass
 class RecoveryConfig:  # §3.4
     eval_every: int = 25
     sustain_evals: int = 3
