@@ -1,0 +1,5 @@
+# Minimal: no build backend, nothing is pip-installed. Only pytest config.
+# Scripts add src/ to sys.path themselves; pytest uses `pythonpath` below.
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
