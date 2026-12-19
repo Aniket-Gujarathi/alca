@@ -396,7 +396,8 @@ def plot_staleness(rows, gate, path):
                 g = [r for r in gate if r["width"] == w and r["d_out"] == d and r["layer"] == l and r["pred"] == p]
                 if g and g[0].get("n_be") is not None:
                     hz = g[0]["horizon"]
-                    hzs = "n/a" if hz is None else (f">{hz['horizon']}" if hz["censored"] else f"{hz['horizon']}")
+                    hzs = ("n/a" if hz is None else
+                           ("not stale by 400 (censored)" if hz["censored"] else f"{hz['horizon']}"))
                     txt.append(f"{p}: N_be {g[0]['n_be']:.0f} (grid {g[0]['n_be_grid']:.0f}), horizon {hzs}")
             ax.text(0.02, 0.03, "\n".join(txt), transform=ax.transAxes, fontsize=6.5, color=INK, va="bottom")
             ax.set_ylim(-0.1, 1.02)
@@ -411,7 +412,8 @@ def plot_staleness(rows, gate, path):
     h, lab = axes[0, 0].get_legend_handles_labels()
     fig.legend(h, lab, loc="upper center", ncol=3, frameon=False, fontsize=8)
     fig.text(0.5, 0.005, "Seed-mean median credit cosine of fixed (not refit) predictors. N_be: n=16 updates to "
-             "repay chosen-lr fit FLOPs (grid: full lr grid). Horizon: last k with cos ≥ 90% of k=0, variant (i).",
+             "repay chosen-lr fit FLOPs (grid: full lr grid). Horizon: last k with cos ≥ 90% of k=0, variant (i); "
+             "'censored' = still ≥ 90% at k=400, not a failure.",
              ha="center", fontsize=7.5, color=INK2)
     fig.tight_layout(rect=(0, 0.02, 1, 0.94))
     fig.savefig(path, dpi=130)
@@ -465,7 +467,7 @@ def print_tables(summary):
             print(f"{g['width']:>4} {g['d_out']:>3} {g['layer']:>2} {g['pred']:>6} | infeasible")
             continue
         hz = g["horizon"]
-        hzs = "n/a" if hz is None else (f">{hz['horizon']}" if hz["censored"] else str(hz["horizon"]))
+        hzs = "n/a" if hz is None else (f"{hz['horizon']}c" if hz["censored"] else str(hz["horizon"]))
         print(f"{g['width']:>4} {g['d_out']:>3} {g['layer']:>2} {g['pred']:>6} | {g['gcos16']:>6.3f} "
               f"{g['gcos16_ridge']:>6.3f} {g['gcos16_dfa']:>6.3f} {fmt(g['a']):>5} | {g['red_best']:>8.2e} "
               f"{g['red_best_exact']:>8.2e} {fmt(g['b']):>5} | {g['rpf']:>8.2e} {g['rpf_exact']:>8.2e} "
@@ -484,6 +486,98 @@ def print_tables(summary):
                 if c and gq and o:
                     cells.append(f"n_p={n_p}: {c[0]['median']:.3f}/{gq[0]['cos']['median']:.3f}/{o[0]['dmse_best']:.2e}")
             print(f"  l{l} {p:>6}  " + "   ".join(cells))
+
+
+# ---------------------------------------------------------------- linearizability check (M3 review)
+N_JAC_VAR = 512
+
+
+def linearizability(name: str) -> list:
+    """Per layer 1–4: Jacobian variability ‖J_l(x) − E[J_l]‖_F / ‖E[J_l]‖_F over the first 512
+    held-out samples (jacrev on the tail, vmapped), and the mean-direction baseline's gradient
+    cosine (n=16) on the same 2048 held-out samples as the main metrics."""
+    from torch.func import vmap
+    model, meta = load_checkpoint(REPO_ROOT / "checkpoints" / f"{name}.pt", DEV)
+    tcfg = TaskConfig(**meta["task"])
+    task = make_task(tcfg).to(DEV)
+    xp, yp = draw(tcfg, task.post, "m3_probe", N_PROBE_MAX)
+    xh, yh = draw(tcfg, task.post, "m3_heldout", N_HELDOUT)
+    Cp, Ch = exact_credit(model, xp, yp), exact_credit(model, xh, yh)
+    out = []
+    for l in (1, 2, 3, 4):
+        with torch.no_grad():
+            J = vmap(jacrev(lambda v: tail_forward(model, l, v)))(Ch["h"][l][:N_JAC_VAR])  # (N, d_out, d_l)
+        Jbar = J.mean(0)
+        ratio = (J - Jbar).flatten(1).norm(dim=1) / Jbar.norm().clamp_min(1e-30)
+        u = Cp["delta"][l][:round(0.8 * 256)].mean(0, keepdim=True)
+        u = u / u.norm().clamp_min(1e-30)
+        d, a, hp = Ch["delta"][l], Ch["a"][l], Ch["h"][l - 1]
+        nb = d.shape[0] // 16
+        sh = lambda t: t[:nb * 16].reshape(nb, 16, -1)  # noqa: E731
+        g = flat_grad(*local_grad(sh(d), sh(a), sh(hp)))
+        gu = flat_grad(*local_grad(sh(u.expand_as(d)), sh(a), sh(hp)))
+        out.append({"config": name, "width": model.dims[1], "d_out": tcfg.d_out, "seed": tcfg.seed,
+                    "layer": l, "jac_var": q(ratio), "n_samples": N_JAC_VAR,
+                    "gcos16_mean_dir": q(safe_cos(gu, g))})
+    return out
+
+
+def linear_r2(rungs=(3, 4), d_outs=(1, 16), seeds=(0, 1), n_fit=8192) -> list:
+    """R² of the best affine fit y ≈ xW + b of the teacher (pre and post shift), fit by least squares
+    on n_fit fresh samples (stream `m3_linr2`), scored on the validation set (sum over output dims).
+    New in the M3 review (M1 did not compute it). Rung 4 is context for the 'hard config' proposal."""
+    rows = []
+    for r in rungs:
+        for d in d_outs:
+            for s in seeds:
+                cfg = TaskConfig(rung=r, d_out=d, seed=s, T_pre=1, T_max=1)
+                task = make_task(cfg)
+                x = sample_inputs(n_fit, cfg, make_generator(s, "m3_linr2"))
+                X = torch.cat([x, torch.ones(n_fit, 1)], 1).double()
+                Xv = torch.cat([task.val.x, torch.ones(task.val.x.shape[0], 1)], 1).double()
+                row = {"rung": r, "d_out": d, "seed": s}
+                for tag, t, yv in (("pre", task.pre, task.val.y_pre), ("post", task.post, task.val.y_post)):
+                    W = torch.linalg.lstsq(X, teacher_forward(t, x).double()).solution
+                    yv = yv.double()
+                    row[f"r2_{tag}"] = (1 - (Xv @ W - yv).pow(2).sum() / (yv - yv.mean(0)).pow(2).sum()).item()
+                rows.append(row)
+    return rows
+
+
+def update_with_linearizability(path: Path) -> dict:
+    summary = json.loads(path.read_text())
+    rows = summary["rows"]
+    lin = []
+    for name in CONFIGS:
+        lin += linearizability(name)
+    for r in lin:  # attach existing ridge/mean-dir numbers for side-by-side reporting
+        sel = lambda kind, p, **kw: [x for x in rows if x["kind"] == kind and x["config"] == r["config"]  # noqa: E731
+                                     and x["layer"] == r["layer"] and x["pred"] == p and x["n_p"] == 256
+                                     and all(x.get(k) == v for k, v in kw.items())]
+        r["gcos16_ridge"] = sel("grad", "ridge", n=16)[0]["cos"]["median"]
+        r["credit_cos_ridge"] = sel("credit", "ridge")[0]["median"]
+        r["credit_cos_mean_dir"] = sel("credit", "mean_dir")[0]["median"]
+    summary["linearizability"] = lin
+    summary["linear_r2"] = linear_r2()
+    summary["gate1"] = gate1(rows)          # recomputed: censored-horizon wording
+    path.write_text(json.dumps(summary, indent=1, default=float) + "\n")
+    return summary
+
+
+def print_linearizability(summary):
+    print("\nLinearizability (layers 1–4): Jacobian variability ‖J−E[J]‖_F/‖E[J]‖_F (median [IQR], 512 "
+          "held-out), ridge vs mean-direction (credit cos | grad cos n=16)")
+    print(f"{'config':<20} {'l':>2} {'jac_var med':>11} {'IQR':>15} | {'cred ridge':>10} {'cred mdir':>9} | "
+          f"{'gcos ridge':>10} {'gcos mdir':>9}")
+    for r in summary["linearizability"]:
+        jv = r["jac_var"]
+        iqr = f"[{jv['q25']:.3f}, {jv['q75']:.3f}]"
+        print(f"{r['config']:<20} {r['layer']:>2} {jv['median']:>11.3f} {iqr:>15} | "
+              f"{r['credit_cos_ridge']:>10.3f} {r['credit_cos_mean_dir']:>9.3f} | {r['gcos16_ridge']:>10.3f} "
+              f"{r['gcos16_mean_dir']['median']:>9.3f}")
+    print("\nLinear R² of the teacher (affine least squares, scored on val): rung, d_out, seed -> pre / post")
+    for r in summary["linear_r2"]:
+        print(f"  rung {r['rung']} d_out {r['d_out']:>2} seed {r['seed']}: {r['r2_pre']:.3f} / {r['r2_post']:.3f}")
 
 
 # ---------------------------------------------------------------- Gate 1 criteria (§7 #31)
@@ -524,10 +618,12 @@ def gate1(rows):
                                    and r["layer"] == l]) for b in ("fit_flops", "fit_flops_grid")}
 
                     def crit_d(nb):
+                        # horizon censored at 400 (cosine never fell below 90%) is NOT a failure:
+                        # if N_be > 400 the outcome is unknown ("censored"), not False.
                         if hz is None or nb is None:
                             return None
                         if hz["censored"]:
-                            return True if nb <= STALE_KS[-1] else "undetermined"
+                            return True if nb <= STALE_KS[-1] else "censored"
                         return nb < hz["horizon"]
                     out.append({
                         "width": w, "d_out": d, "layer": l, "pred": p,
@@ -546,7 +642,13 @@ def main():
     ap.add_argument("--configs", nargs="+", default=CONFIGS)
     ap.add_argument("--tag", default="m3_credit")
     ap.add_argument("--plot_from", default=None, help="only make plots/tables from a summary JSON")
+    ap.add_argument("--linearizability", default=None,
+                    help="add the linearizability check to this summary JSON (in place), then exit")
     args = ap.parse_args()
+    if args.linearizability:
+        summary = update_with_linearizability(Path(args.linearizability))
+        print_linearizability(summary)
+        return
     if args.plot_from:
         summary = json.loads(Path(args.plot_from).read_text())
         rows, plots = summary["rows"], REPO_ROOT / "results" / "plots"
@@ -556,6 +658,8 @@ def main():
         plot_staleness(rows, summary["gate1"], plots / "m3_staleness.png")
         plot_sweep(rows, plots / "m3_probe_sweep.png")
         print_tables(summary)
+        if "linearizability" in summary:
+            print_linearizability(summary)
         return
     all_rows, timing = [], {}
     for name in args.configs:
