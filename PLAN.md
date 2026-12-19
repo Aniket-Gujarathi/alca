@@ -207,7 +207,7 @@ Outputs: a table plus plots of cosine vs. layer depth for each predictor, for d_
 - **Done when:** `test_flops.py` passes (show the output) and a validation table is shown. Stop.
 
 ### Milestone 5 — Adaptation arms (one config first) ⟵ **DECISION GATE 2**
-All arms start from the same pretrained checkpoint, see the same stream, and use SGD (lr tuned per arm on a 3-value grid, the same size for every arm, matching the oracle search; grids reported). [§7 #25] Online batch size n = 16.
+All arms start from the same pretrained checkpoint, see the same stream, and use SGD, with lr tuned per arm under the grid rule of §7 #26 (start from 3 log-spaced values, extend at an edge, up to 5); the same rule for every arm; final grid logged per arm. [§7 #25, #26] Online batch size n = 16.
 
 | Arm | Mechanism | Learning cost per update |
 |---|---|---|
@@ -339,7 +339,7 @@ These decisions resolve the issues raised in the M0 review. Sections marked `[§
     (§3.4)
 18. **Seed.** One seed controls teacher, shift, data and student init, through named sub-streams. (§3.3)
 19. **Values set later.** These are fixed in the milestone that needs them and reported there: lr grids, predictor sizes and fit steps, the ridge λ grid, ε, the stall window W, the gate warm-up, and the gate-off window.
-    - The lr grid has the same size for every arm: 3 values, following #25 and §5.
+    - The lr grid follows the rule in #26, the same for every arm (§5).
     - Retention is normalized by the teacher's own response energy.
 
     (§3.3, §M5)
@@ -355,5 +355,14 @@ These decisions resolve the issues raised in the M0 review. Sections marked `[§
     - Rerun the top 3 subsets on all seeds with the same grid.
     - The oracle is the one of those 3 with the lowest mean FLOPs-to-recover.
     - Estimate the runtime before running.
+
+    (§M5)
+
+### E. Follow-up decisions
+26. **Learning-rate grid rule** (replaces the fixed 3-value grid; plan-v2).
+    - Start with 3 log-spaced values, adjacent values at least ~3× apart.
+    - If an arm's best lr (by its validation tuning criterion) is at a grid edge, add one value in that direction at the same spacing. Repeat until the best lr is interior or the grid has 5 values.
+    - The same rule applies to every arm, including C's subset search and the top-3 reruns of #25 (an interpretation, adopted at plan-v2). The final grid is logged per arm, and per subset for C.
+    - The grids in #17's fallback check and #25 follow this rule.
 
     (§M5)
