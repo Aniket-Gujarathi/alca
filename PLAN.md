@@ -123,8 +123,8 @@ where y' is the post-shift teacher. This measures whether the student's dependen
 
 ### 3.4 Recovery criterion
 The post-shift task may be harder for this architecture than the pre-shift one, so the threshold is set from a reference model:
-- **Reference:** for each (rung, L, w, d_out, seed), take the pretrained checkpoint and run full-backprop Adam on fresh post-shift samples (batch 256, lr chosen from a small grid by validation MSE) until validation MSE improves by < 1% over 2,000 steps, capped at 20k steps. [§7 #17] Call the result `MSE_post_ref`. This is offline calibration only.
-- `τ = 1.2 × MSE_post_ref`. Report `MSE_pre`, `MSE_post_ref`, and their ratio.
+- **Reference:** for each (rung, L, w, d_out, seed), take the pretrained checkpoint and run full-backprop Adam on fresh post-shift samples (batch 256, lr chosen from a small grid by validation MSE) until validation MSE improves by < 1% over 2,000 steps, capped at 20k steps. [§7 #17] `MSE_post_ref` = the **best** validation MSE over the reference run (not its final value). [§7 #28] This is offline calibration only.
+- `τ = 1.2 × MSE_post_ref`. Report `MSE_pre`, `MSE_post_ref`, and their ratio. `MSE_pre` = the pre-shift validation MSE of the pretrained checkpoint, which holds the *final* pretraining weights. [§7 #27]
 - **Pre-registered fallback:** if arm A at its best lr is censored at T_max on any seed of the M5 single-config run, set τ = 1.5 × MSE_post_ref for all arms and for the controller, and report it. [§7 #17]
 - `steps_to_recover` = the first post-shift step at which post-shift **validation** MSE ≤ τ, sustained for 3 consecutive evaluations (evaluate at post-shift steps 0, 25, 50, …); it is the step of the first of those 3 evaluations. Censored if not reached within `T_max`. Report the final-test MSE at that step, or at `T_max` for censored runs. [§7 #16]
 - Evaluation passes are diagnostics and are not counted as learning cost; all arms use the same evaluation schedule.
@@ -366,3 +366,6 @@ These decisions resolve the issues raised in the M0 review. Sections marked `[§
     - The grids in #17's fallback check and #25 follow this rule.
 
     (§M5)
+
+27. **Pretrained checkpoints hold the final weights** (decided after M2), not the best-validation weights. All arms share them. MSE_pre is that checkpoint's pre-shift validation MSE. (§3.4, §M2)
+28. **MSE_post_ref = the reference run's best validation MSE**, not its final one. The minimum over evaluations is slightly optimistic, which makes τ slightly stricter; the final value is also logged. (§3.4)
