@@ -23,8 +23,8 @@ The scientific specification is in `PLAN.md`. Read it before any work. This file
 ## Code style
 - Plain PyTorch, numpy, matplotlib, pytest. Configs are dataclasses plus argparse; logs are JSON/JSONL.
 - No Lightning, Hydra, W&B, or new abstraction layers unless asked. Small, readable files.
-- Seed everything. Each run writes `results/<run_name>/config.json` and `metrics.jsonl`.
-- Hardware: RTX 5060 Ti (16 GB VRAM), 16 GB RAM, Ubuntu. Keep tensors on the GPU and models small.
+- Seed everything. Each run writes `results/runs/<run_name>/config.json` and `metrics.jsonl`.
+- Hardware: RTX 5060 Ti (16 GB VRAM), 14 GiB usable system RAM, Ubuntu. Keep tensors on the GPU and models small.
 
 ## Git conventions
 - One commit per approved milestone, plus separate small commits for fixes I request during review.

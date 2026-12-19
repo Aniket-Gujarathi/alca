@@ -23,8 +23,8 @@
 3. **One milestone at a time.** Each milestone ends with tests plus a short report. **Stop and wait for my review** before starting the next one.
 4. **Never claim a test passed or a result exists unless you ran it and show the actual output.** If something fails, say so and show the error.
 5. **Keep it simple.** Plain PyTorch, dataclass configs plus argparse, JSON/JSONL logs. No Lightning, Hydra, W&B, or new abstractions unless I ask. Small files, no premature generality.
-6. **Reproducibility.** Every run sets seeds and writes `config.json` and `metrics.jsonl` to `results/<run_name>/`.
-7. **Hardware.** RTX 5060 Ti 16 GB VRAM, 16 GB system RAM, Ubuntu. Keep data on the GPU; everything here is small. A Blackwell GPU needs a recent CUDA build of PyTorch, so verify `torch.cuda.is_available()` and run a matmul on the GPU in Milestone 0. If it fails, stop and report; don't try to fix drivers.
+6. **Reproducibility.** Every run sets seeds and writes `config.json` and `metrics.jsonl` to `results/runs/<run_name>/`.
+7. **Hardware.** RTX 5060 Ti 16 GB VRAM, 14 GiB usable system RAM, Ubuntu. Keep data on the GPU; everything here is small. A Blackwell GPU needs a recent CUDA build of PyTorch, so verify `torch.cuda.is_available()` and run a matmul on the GPU in Milestone 0. If it fails, stop and report; don't try to fix drivers.
 8. **Ambiguity.** If a design choice here is ambiguous, pick the simplest option, state it explicitly in your report, and continue. Ask only if the choice would change the conclusions.
 
 ---
@@ -77,7 +77,9 @@ alca/
   - *Credit extraction:* `L_sum = Σ_i ½‖ŷ_i − y_i‖²`. Because it's a sum, `autograd.grad(L_sum, h_l)` returns per-sample δ directly.
   - *All parameter updates (every arm):* `L_mean = L_sum / n`. Exact and approximate updates must both equal the gradient of L_mean, so learning rates mean the same thing across arms.
 - Output residual: `e_i = ŷ_i − y_i ∈ R^{d_out}`.
-- **Exact credit at layer l:** `δ_l,i = ∂L/∂h_l,i` (gradient w.r.t. the *post-activation* h_l). Because L is a sum over samples, `torch.autograd.grad(L, h_l)` returns all per-sample δ in one backward pass.
+- **Exact credit at layer l:** `δ_l,i = ∂L_sum/∂h_l,i` (gradient w.r.t. the *post-activation* h_l). Because L_sum is a sum over samples, `torch.autograd.grad(L_sum, h_l)` returns all per-sample δ in one backward pass. [§7 #5]
+- **Depth:** L is the number of linear layers including the head (L − 1 hidden layers).
+- **MSE** = mean over samples *and* output dims of (ŷ − y)², so `L_mean = (d_out/2)·MSE`. Every threshold (τ, gate-off, stall) and every reported error uses MSE. [§7 #6]
 - Identity to verify in tests: `δ_l,i = J_l(h_l,i)ᵀ e_i`, where `J_l = ∂ŷ/∂h_l`.
 
 ### 3.2 Local update rule for layer l (given any credit estimate δ̂ for h_l)
@@ -86,42 +88,45 @@ g_a  = δ̂ ⊙ relu'(a_l)              # local, exact
 ΔW_l = −η · g_aᵀ h_{l−1} / n         # outer product, no downstream backward
 Δb_l = −η · mean(g_a)
 ```
-With exact δ, this equals `−η ∇_{W_l} L_mean`. Add a test that checks this. For the output layer L the exact credit is e itself, which is always local.
+With exact δ, this equals `−η ∇_{W_l} L_mean`. Add a test that checks this. For the output layer L the exact credit is e itself, which is always local. The head has no ReLU, so for l = L, `g_a = e` (no mask). [§7 #7]
 
 Predicted parameter gradient: `ĝ_{W_l} = (δ̂ ⊙ relu'(a_l))ᵀ h_{l−1} / n`.
 
 ### 3.3 Teacher tasks (in `tasks.py`)
 Inputs: `x = [x_A, x_B, x_C]`, each of dim `d_in` (default 16), x ~ N(0, I).
 Component teachers `f_k`: fixed random 2-layer tanh MLPs, `R^{d_in} → R^{m}` (default m = 16).
+Every teacher MLP (f_k, g, h) is `W_2 tanh(W_1 z + b_1) + b_2` (tanh hidden layer, linear output), weights N(0, 1/fan_in), zero biases; hidden width 32 for f_k and 64 for g and h. [§7 #12]
 The output dim `d_out` is configurable: {1, 16, 64}.
 
 Three difficulty rungs:
 - **Rung 2, additive:** `y = Σ_k U_k f_k(x_k)`, with U_k fixed random `d_out × m`.
-- **Rung 3, compositional:** `y = g([f_A(x_A), f_B(x_B), f_C(x_C)])`, where g is a fixed random 2-layer tanh MLP. Option `overlap=p`: x_B shares a fraction p of its dims with x_A.
-- **Rung 4, deep compositional:** `y = h(g([f_A(x_A), f_B(x_B), f_C(x_C)]))`, with g and h fixed random 2-layer tanh MLPs. This is rung 3 with a deeper downstream stack, so the change in f_B must be credited through more nonlinear stages. Components A, B and C exist, so retention is defined the same way as in rung 3.
+- **Rung 3, compositional:** `y = g([f_A(x_A), f_B(x_B), f_C(x_C)])`, where g is a fixed random 2-layer tanh MLP. Option `overlap=p`: x_B shares a fraction p of its dims with x_A. Default p = 0; no milestone uses overlap. If p > 0 (p·d_in must be an integer), the student input contains each unique dim once, and retention pairs for A vary only A's private dims. [§7 #13]
+- **Rung 4, deep compositional:** `y = h(g([f_A(x_A), f_B(x_B), f_C(x_C)]))`, with g and h fixed random 2-layer tanh MLPs; g: R^{K·m} → R^{m} and h: R^{m} → R^{d_out} (in rung 3, g: R^{K·m} → R^{d_out}). [§7 #12] This is rung 3 with a deeper downstream stack, so the change in f_B must be credited through more nonlinear stages. Components A, B and C exist, so retention is defined the same way as in rung 3.
 
-**Concept shift:** `f_B → f_B'`. Re-sample a fraction ρ ∈ {0.25, 0.5, 1.0} of f_B's weights (default 1.0), and keep everything else fixed. The input distribution is unchanged (pure concept shift).
+**Concept shift:** `f_B → f_B'`. Re-sample a fraction ρ_shift ∈ {0.25, 0.5, 1.0} of f_B's weights (default 1.0): an element-wise random mask over the weight entries of both f_B layers, re-drawn from the original init distribution with a dedicated RNG stream. Biases and everything else stay fixed. (`rho_shift` in code, distinct from ρ_sel.) [§7 #14] The input distribution is unchanged (pure concept shift).
 
-**Stream:** online batches of size `n` (default 16). `T_pre` steps (default 500) before the shift, then the shift at `t0`, then up to `T_max` steps (default 5000) after it.
+**Stream:** online batches of size `n` (default 16). `T_pre` steps (default 500) before the shift, then the shift at `t0`, then up to `T_max` steps (default 5000) after it. The whole stream is pre-generated on the CPU from the seed and moved to the GPU once. One seed controls teacher, shift, data and student init through named sub-streams. [§7 #18, #23]
+**No arm updates before t0.** Steps 0..T_pre−1 only fill the buffer and calibrate the gate. [§7 #2]
 
-**Replay buffer:** a FIFO buffer holding the last `M` observed stream samples (default M = 1024), shared by all arms. Probe batches, predictor fitting, and any replay draw **only** from this buffer. At time t, a probe needing n_p post-shift samples must wait until the buffer holds that many post-shift samples; otherwise it uses what's available, logs the actual n_p, and is not allowed to fetch new data. Any arm may replay from the buffer. Log sample reuse for every arm.
+**Replay buffer:** a FIFO buffer holding the last `M` observed stream samples (default M = 1024), shared by all arms. Probe batches, predictor fitting, and any replay draw **only** from this buffer. The controller does not know t0: for every controller decision, "post-shift" means "observed since the gate turned on" (t0 is used only for logging and metrics). Every probe uses the most recent n_p samples observed since gate-on. The first probe after gate-on waits until n_p such samples exist (16 steps at n_p = 256, n = 16), with no updates while waiting, and logs the wait and the actual n_p. No probe may fetch new data. [§7 #1, #15] Any arm may replay from the buffer. Log sample reuse for every arm.
 
 **Data splits (strict):**
 - *Stream / buffer:* the only data used for learning, probes and predictor fitting.
-- *Validation set* (default 2048, pre- and post-shift targets): used for learning-rate tuning, controller thresholds, and the recovery-based stopping rule.
+- *Validation set* (default 2048, pre- and post-shift targets): used for learning-rate tuning, offline choice of controller hyperparameters, and measuring recovery (§3.4). The online controller never reads validation MSE. [§7 #1]
 - *Final test set* (default 4096): reporting only. Nothing in the algorithm or the tuning may read it.
 
 **Retention diagnostic (finite-difference response):** for component k ∈ {A, C}, sample pairs that differ only in x_k:
 ```
 R_k = E ‖ [ŷ(x_k¹, rest) − ŷ(x_k², rest)] − [y'(x_k¹, rest) − y'(x_k², rest)] ‖²
 ```
-where y' is the post-shift teacher. This measures whether the student's dependence on unaffected components is correct. Report it both normalized and raw. In rung 2 it isolates A and C exactly; in rungs 3 and 4 it's a proxy (document this).
+where y' is the post-shift teacher. This measures whether the student's dependence on unaffected components is correct. Report it both raw and normalized by the teacher's own response energy `E ‖y'(x_k¹, rest) − y'(x_k², rest)‖²`. [§7 #19] In rung 2 it isolates A and C exactly; in rungs 3 and 4 it's a proxy (document this).
 
 ### 3.4 Recovery criterion
 The post-shift task may be harder for this architecture than the pre-shift one, so the threshold is set from a reference model:
-- **Reference:** for each (rung, L, w, d_out, seed), take the pretrained checkpoint and run full-backprop Adam on fresh post-shift samples for a long budget (default 20k steps) until validation MSE plateaus. Call the result `MSE_post_ref`. This is offline calibration only.
+- **Reference:** for each (rung, L, w, d_out, seed), take the pretrained checkpoint and run full-backprop Adam on fresh post-shift samples (batch 256, lr chosen from a small grid by validation MSE) until validation MSE improves by < 1% over 2,000 steps, capped at 20k steps. [§7 #17] Call the result `MSE_post_ref`. This is offline calibration only.
 - `τ = 1.2 × MSE_post_ref`. Report `MSE_pre`, `MSE_post_ref`, and their ratio.
-- `steps_to_recover` = the first post-shift step at which post-shift **validation** MSE ≤ τ, sustained for 3 consecutive evaluations (evaluate every 25 steps). Censored if not reached within `T_max`. Report the final-test MSE at that step.
+- **Pre-registered fallback:** if arm A at its best lr is censored at T_max on any seed of the M5 single-config run, set τ = 1.5 × MSE_post_ref for all arms and for the controller, and report it. [§7 #17]
+- `steps_to_recover` = the first post-shift step at which post-shift **validation** MSE ≤ τ, sustained for 3 consecutive evaluations (evaluate at post-shift steps 0, 25, 50, …); it is the step of the first of those 3 evaluations. Censored if not reached within `T_max`. Report the final-test MSE at that step, or at `T_max` for censored runs. [§7 #16]
 - Evaluation passes are diagnostics and are not counted as learning cost; all arms use the same evaluation schedule.
 
 ---
@@ -144,7 +149,7 @@ The post-shift task may be harder for this architecture than the pre-shift one, 
 
 ### Milestone 2 — Student model and pretraining
 - `models.py`: an MLP with configurable depth L ∈ {4, 6, 8} and width w ∈ {128, 256, 512, 1024}, plus a `forward(x, capture=True)` that returns all `a_l` and `h_l`.
-- `01_pretrain.py`: train on the pre-shift task with Adam until the test MSE plateaus. Save checkpoints for the grid {rung} × {L} × {w} × {d_out} × {seed}. Start with only rung 3, L = 6, w ∈ {128, 512}, d_out ∈ {1, 16}, and 2 seeds. Expand later.
+- `01_pretrain.py`: train on the pre-shift task with Adam until the pre-shift **validation** MSE plateaus; the test set is never read for stopping (§5b.3). [§7 #21] Save checkpoints for the grid {rung} × {L} × {w} × {d_out} × {seed}. Start with only rung 3, L = 6, w ∈ {128, 512}, d_out ∈ {1, 16}, and 2 seeds. Expand later.
 - Tests: the model overfits 64 samples to near-zero loss; capture returns the correct shapes.
 - **Done when:** a pretraining table (config → final pre-shift test MSE, wall-clock) is shown. Stop.
 
@@ -153,13 +158,13 @@ This is the cheapest test of the core mechanism. Do it before building any adapt
 
 `credit.py`:
 - Per-sample exact δ_l for all hidden layers via a single `autograd.grad`.
-- Test: δ_l matches `J_lᵀ e` computed with `torch.func.jacrev` on a few samples (tolerance 1e-5).
+- Test: δ_l matches `J_lᵀ e` computed with `torch.func.jacrev` on a few samples (tolerance 1e-5, in float64). [§7 #22]
 
 `predictors.py`: each predictor maps (h_l, e) → δ̂_l and is fit on a **probe batch** (default n_p = 256) of post-shift samples, using the **pretrained, not-yet-adapted** network. (Milestone 3 is an offline diagnostic, so it may draw fresh samples. The operating arms in Milestone 5 must use the replay buffer.)
-1. **DFA:** a fixed random `B ∈ R^{d_out × d_l}` (Gaussian, scaled), giving `δ̂ = e B`. Not fit; this is the floor.
+1. **DFA:** a fixed random `B ∈ R^{d_out × d_l}` with entries N(0, 1/d_out), giving `δ̂ = e B`. Not fit; this is the floor. Its magnitude is arbitrary, so the per-predictor best-η one-step comparison is the fair one. [§7 #11]
 2. **Linear ridge:** `B = (EᵀE + λI)⁻¹ Eᵀ D` with `E ∈ R^{n_p × d_out}` and `D ∈ R^{n_p × d_l}`, giving `δ̂ = e B`. Choose λ by a held-out split. Note: with d_out = 1 this is a fixed direction scaled by e. That is expected and is a result, not a bug.
-3. **Gated-linear (h-conditioned, cheap):** `δ̂ = (e B) ⊙ m_φ(h_l)`, with `m_φ` = a small MLP from h_l to sigmoid gates in R^{d_l}.
-4. **MLP-conditioned:** `δ̂ = M_φ([h_l, e])`, a small MLP. Size its hidden layer so its forward FLOPs are ≤ 25% of the downstream backward FLOPs from layer l. Report the ratio.
+3. **Gated-linear (h-conditioned, cheap):** `δ̂ = (e B) ⊙ m_φ(h_l)`, with `m_φ` = a small MLP from h_l to sigmoid gates in R^{d_l}. B is initialized at the ridge solution and trained jointly with φ; m_φ is sized under the same 25% FLOP cap as predictor 4. [§7 #10]
+4. **MLP-conditioned:** `δ̂ = M_φ([h_l, e])`, a small MLP. Size its hidden layer so its forward FLOPs are ≤ 25% of the downstream backward FLOPs from layer l. Report the ratio. Downstream backward FLOPs from layer l = `Σ_{j=l+1}^{L} 2·d_{j−1}·d_j` per sample (input-gradients only). If the cap admits no hidden unit (always at l = L−1, whose exact credit is just `e·W_L`), the predictor is reported as infeasible at that layer. [§7 #8]
 
 Fit predictors 3 and 4 with a loss of `(1 − cos(δ̂, δ)) + β·‖δ̂ − δ‖²/‖δ‖²` (default β = 0.1), using Adam for a fixed number of steps on the probe batch. Report the fitting FLOPs.
 
@@ -180,7 +185,7 @@ Fit predictors 3 and 4 with a loss of `(1 − cos(δ̂, δ)) + β·‖δ̂ − �
 Outputs: a table plus plots of cosine vs. layer depth for each predictor, for d_out = 1 vs. 16 and w = 128 vs. 512.
 
 **Gate 1 (report to me, then stop):**
-- Does the conditioned predictor's held-out cosine clearly beat linear and DFA at mid and deep layers?
+- Does the conditioned predictor's held-out cosine clearly beat linear and DFA at mid and deep layers? Judge on layers l ≤ L−2; layer L−1 is trivial, since linear ridge recovers `e·W_L` exactly. [§7 #8]
 - Is its cost a clear fraction of the downstream backward it replaces?
 - Recommend which E variants (if any) are worth running. Regardless of the outcome, Milestones 4–5 still run arms A, B, C, D, F, because they answer the temporal- and spatial-sparsity questions independently.
 
@@ -202,7 +207,7 @@ Outputs: a table plus plots of cosine vs. layer depth for each predictor, for d_
 - **Done when:** `test_flops.py` passes (show the output) and a validation table is shown. Stop.
 
 ### Milestone 5 — Adaptation arms (one config first) ⟵ **DECISION GATE 2**
-All arms start from the same pretrained checkpoint, see the same stream, and use SGD (lr tuned per arm on a small grid, with the grid reported). Online batch size n = 16.
+All arms start from the same pretrained checkpoint, see the same stream, and use SGD (lr tuned per arm on a 3-value grid, the same size for every arm, matching the oracle search; grids reported). [§7 #25] Online batch size n = 16.
 
 | Arm | Mechanism | Learning cost per update |
 |---|---|---|
@@ -211,14 +216,17 @@ All arms start from the same pretrained checkpoint, see the same stream, and use
 | C | Oracle layer subset, exact gradients | partial backward down to the lowest-index oracle layer |
 | D | Probe-selected layers, exact gradients | probe + partial backward |
 | E-lin / E-gate / E-mlp / E-dfa | Probe-selected layers, *predicted* local credit (§3.2) | probe + predictor fit + predictor inference + local update |
-| F | Last-k layers exact (truncated backprop), k ∈ {1, 2} | partial backward through the top k layers only |
+| F | Last-k layers exact (truncated backprop), k ∈ {1, 2}; uses the same gate as B–E [§7 #3] | partial backward through the top k layers only, only on gate-on steps |
 
 Details:
 - **Probe data:** every probe and predictor fit draws only from the replay buffer (§3.3), never from future stream samples.
-- **Event gate (`controller.py`):** maintain an EMA mean and variance of the online batch loss (stream data, not test data) during the pre-shift period. Gate on when `loss > μ + kσ` (k = 3), or use CUSUM (choose one and report which). Gate off after recovery is sustained. Log false triggers before t0 and detection delay after t0. Arms B–E all use the same gate.
-- **Layer selection (D, E):** one probe (full backward on a probe batch, n_p = 256). Score each layer by `‖∇_{W_l} L‖² / weight-grad cost_l`, then select greedily until the selected layers cover a fraction ρ_sel (default 0.8) of the total `‖∇L‖²`, capped at k_max layers. Log the selected set.
-- **Oracle (C):** offline only, an optimistic reference, not a deployable method. Find the layer subset with the lowest learning FLOPs-to-recover. For L ≤ 6, enumerate **all** non-empty subsets of the trainable layers. For L > 6, search only contiguous blocks and single layers, and label the result a **restricted oracle**. Report the search space and the total search cost separately; neither counts as an operating cost.
-- **Probe trigger for E (refresh):** re-probe and refit when (a) the loss EMA slope over the last W steps is ≥ 0 while still above τ (a stall), or (b) a max interval is reached (default 500 steps). Count every probe in the cost. Optional spot-check variant: an exact δ on 8 samples every S steps, with its cost counted, re-probing when cosine falls below c_min.
+- **Event gate (`controller.py`):** maintain an EMA mean μ and variance σ² of **log(online batch loss)** (stream data only), updated only while the gate is off. Gate on when `log(loss) > μ + 3σ` (CUSUM is not used). Gate off when the EMA of the online batch MSE is ≤ τ, sustained over a window fixed in M5; that MSE is computed before the update, so it is an unbiased estimate. τ is a disclosed piece of offline knowledge, identical for all gated arms. Before t0 no arm updates: exceedances after the gate's warm-up are logged as false triggers, with their would-be cost. Log detection delay after t0. Arms B–F all use the same gate. [§7 #1, #2, #3, #20]
+- **Layer selection (D, E):** one probe (full backward on a probe batch, n_p = 256). Score each layer by `‖∇_{W_l} L_mean‖² / c_l`, with an arm-specific cost c_l (per sample; input-grad and weight-grad of layer j each cost `2·d_{j−1}·d_j`) [§7 #9]:
+  - **D:** c_l = marginal cost of extending the partial backward to cover l, given the already-selected set S. Let s = min(S ∪ {L}). If l > s, c_l = weight-grad of l only. Otherwise c_l = input-grads of layers l+1..s + weight-grad of l (with S empty: input-grads of all layers above l + weight-grad of l). Scores are recomputed after each pick.
+  - **E (each variant):** c_l = that variant's predictor inference cost at l + local-update (weight-grad) cost of l; no reach cost. For the head, predictor cost = 0 (its credit is e).
+  Select greedily (highest score first) until the selected layers cover a fraction ρ_sel (default 0.8) of the total `‖∇L_mean‖²`, capped at k_max = 2 layers (ablation: k_max = 3, single config only). Log the selected set. [§7 #4]
+- **Oracle (C):** offline only, an optimistic reference, not a deployable method. Find the layer subset with the lowest learning FLOPs-to-recover. For L ≤ 6, enumerate **all** non-empty subsets of the trainable layers (63 at L = 6): search every subset on 1 seed with a 3-value lr grid, rank subsets by their best FLOPs-to-recover (censored ranked last), then rerun the top 3 subsets on all seeds with the same grid. The oracle is the one of those 3 with the lowest mean FLOPs-to-recover across seeds. Estimate the runtime before running. [§7 #25] For L > 6, search only contiguous blocks and single layers, and label the result a **restricted oracle**. Report the search space and the total search cost separately; neither counts as an operating cost.
+- **Probe trigger for E (refresh):** re-probe and refit when (a) the slope of the online-batch-MSE EMA over the last W steps is ≥ 0 while that EMA is still above τ (a stall; stream data only, §7 #1), or (b) a max interval is reached (default 500 steps). Count every probe in the cost. Optional spot-check variant: an exact δ on 8 samples every S steps, with its cost counted, re-probing when cosine falls below c_min.
 - **Multiple selected layers in E:** layers are updated simultaneously from the same forward pass. Note that updating an upper selected layer makes the lower layers' predictors stale. Log cosine (diagnostic-only exact δ on a small held-out batch, cost **excluded** from the algorithm's budget and logged separately) every 25 steps.
 
 Per-run metrics (to `metrics.jsonl`):
@@ -233,7 +241,7 @@ Per-run metrics (to `metrics.jsonl`):
 - wall-clock time
 - peak memory
 
-**Single-config run:** rung 3, L = 6, w = 512, d_out = 16, 3 seeds.
+**Single-config run:** rung 3, L = 6, w = 512, d_out = 16, 3 seeds. Also run the k_max = 3 ablation of D and E on this config. [§7 #4]
 
 **Gate 2 (report, then stop):**
 - A table of all arms: FLOPs-to-recover, steps-to-recover, final retention.
@@ -292,3 +300,60 @@ Alternate B → B' → B → B'' and measure whether re-adaptation to a previous
 ## 6. First prompt to give Claude Code
 
 > Read `CLAUDE.md` and `PLAN.md` fully, including §5b. Before implementing anything, list any mathematical inconsistencies, ambiguous definitions, or reproducibility issues you find, and say how you'd resolve each one. Don't expand the research scope. Then do Milestone 0 only: inspect my environment, report what's installed and what's missing (don't install anything), create the repo skeleton, and run `00_env_check.py`. Show the actual output, then stop and wait for my review.
+
+---
+
+## 7. Resolved decisions (M0 review, 2026-12-19)
+
+These decisions resolve the issues raised in the M0 review. Sections marked `[§7 #k]` above apply them. "Proposal" means the default proposed at M0, which was accepted.
+
+### A. Decisions that could change conclusions
+1. **What the controller can see.** The controller sees only stream losses and its own gate-on time; t0 is used only for logging and metrics. It compares an EMA of the online batch MSE (measured before each update, so unbiased) against τ. τ is disclosed offline knowledge, identical for every gated arm. Validation MSE is used only to measure recovery and to tune hyperparameters, never online. (§3.3, §M5)
+2. **Before the shift.** No arm updates before t0. Steps 0..T_pre−1 only fill the buffer and calibrate the gate. False triggers are logged with their would-be cost. *Known limitation:* the operating phase starts exactly at t0, so a false trigger between the start of operation and the shift can't occur. The pre-shift false-trigger count stands in for it. (§3.3, §M5)
+3. **Arm F is gated.** It uses the same gate as B–E, so E and F differ only in how they get credit. (§M5 table, event gate)
+4. **k_max = 2**, to match F's k ∈ {1, 2}. Ablation: k_max = 3 for D and E on the M5 single config only. (§M5)
+
+### B. Mathematical inconsistencies
+5. δ_l is defined with `L_sum`; every update uses `L_mean`. (§3.1)
+6. MSE = mean over samples and output dims of (ŷ−y)²; `L_mean = (d_out/2)·MSE`. All thresholds and reported errors use MSE. (§3.1)
+7. The head has no ReLU, so for l = L, `g_a = e`, unmasked. (§3.2)
+8. Layer L−1 is trivial: its exact credit is `e·W_L`, which linear ridge recovers exactly. Downstream backward FLOPs from l = `Σ_{j=l+1}^{L} 2·d_{j−1}·d_j` per sample (input-gradients only). A predictor whose cap admits no hidden unit is reported as infeasible at that layer. Gate 1 is judged on l ≤ L−2. (§M3)
+9. **The selection score is arm-specific.** It was fixed, not just flagged.
+   - D: the marginal cost of extending the partial backward to cover l, given the selected set, recomputed after each pick.
+   - E: predictor inference cost plus local-update cost, with no reach cost.
+
+   (§M5 layer selection)
+10. Gated-linear: B starts at the ridge solution and is trained jointly with φ. `m_φ` falls under the same 25% FLOP cap. (§M3)
+11. DFA: B entries N(0, 1/d_out). The per-predictor best-η one-step comparison is the fair one. (§M3)
+
+### C. Ambiguous definitions
+12. **Teachers.** Each teacher is `W_2 tanh(W_1 z + b_1) + b_2`, with weights N(0, 1/fan_in) and zero biases. Hidden width is 32 for f_k and 64 for g and h. In rung 4, g: R^{K·m} → R^{m} and h: R^{m} → R^{d_out}. (§3.3)
+13. **Overlap.** Default p = 0. If p > 0, each unique input dim appears once, and retention pairs for A vary only A's private dims. (§3.3)
+14. **Shift.** An element-wise mask over the weights of both f_B layers, re-drawn from the init distribution with its own RNG stream. The code calls it `rho_shift`. (§3.3)
+15. **First probe.** After gate-on, it waits until n_p samples have been observed since gate-on (16 steps), with no updates while waiting, and logs the wait and the actual n_p. (§3.3)
+16. **steps_to_recover.** It is the first of the 3 sustained evaluations. Evaluations run at post-shift steps 0, 25, 50, … A censored run reports test MSE at T_max. (§3.4)
+17. **Reference run.** Batch 256, Adam with lr from a small validation grid. It stops when validation MSE improves by < 1% over 2,000 steps, capped at 20k steps.
+    - **Pre-registered fallback:** if arm A at its best lr is censored at T_max on any seed of the M5 single-config run, then τ = 1.5 × MSE_post_ref for all arms and for the controller, and this is reported.
+    - "Any seed" is an interpretation, adopted at M0.
+
+    (§3.4)
+18. **Seed.** One seed controls teacher, shift, data and student init, through named sub-streams. (§3.3)
+19. **Values set later.** These are fixed in the milestone that needs them and reported there: lr grids, predictor sizes and fit steps, the ridge λ grid, ε, the stall window W, the gate warm-up, and the gate-off window.
+    - The lr grid has the same size for every arm: 3 values, following #25 and §5.
+    - Retention is normalized by the teacher's own response energy.
+
+    (§3.3, §M5)
+20. **Gate.** Rule: `log(batch loss) > μ + 3σ`, with the EMA of μ and σ² updated only while the gate is off. CUSUM is not used. (§M5)
+
+### D. Validity and reproducibility
+21. M2 pretraining stops on pre-shift **validation** MSE, never test MSE. (§M2)
+22. fp32 matmul precision is "highest", with TF32 off and deterministic algorithms on (`alca.utils.configure_determinism`). The Jacobian credit test runs in float64. (§M3)
+23. Data and teachers are drawn on the CPU from named sub-streams seeded with sha256. The stream is pre-generated and moved to the GPU once. Results are bit-exact only on the same hardware and software. (§3.3)
+24. The run directory is `results/runs/<run_name>/` (gitignored). CLAUDE.md is updated to match. Usable system RAM is 14 GiB. (§1)
+25. **Oracle procedure (L ≤ 6).**
+    - Search all 63 subsets on 1 seed with a 3-value lr grid; censored runs rank last.
+    - Rerun the top 3 subsets on all seeds with the same grid.
+    - The oracle is the one of those 3 with the lowest mean FLOPs-to-recover.
+    - Estimate the runtime before running.
+
+    (§M5)
