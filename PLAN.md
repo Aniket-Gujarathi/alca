@@ -392,6 +392,23 @@ These decisions resolve the issues raised in the M0 review. Sections marked `[§
     - **(c) Efficiency.** Its loss reduction per learning FLOP at n = 16, best η, exceeds the exact gradient's.
     - **(d) Break-even before going stale.** Its break-even N_be (chosen-lr fit cost) is below its staleness horizon under variant (i).
       - The horizon is the last measured k ∈ {0, 25, 100, 400} at which the median credit cosine is still ≥ 90% of its k = 0 value. This is a conservative lower bound.
-      - If the cosine never falls below 90%, the horizon is "> 400". Then (d) holds if N_be ≤ 400, and is undetermined otherwise.
+      - If the cosine never falls below 90%, the horizon is **censored at 400** ("not stale within 400 steps", which is not a failure). Then (d) holds if N_be ≤ 400, and is reported as "censored" (unknown) otherwise. [§7 #34]
       - (d) is also reported with the full-grid fit cost.
     - These criteria are descriptive: they summarize the evidence, they are not significance tests. They are fixed before any M3 result exists. (§M3 Gate 1)
+
+### G. M3 review decisions
+32. **Gated-linear init:** B starts at 2 × B_ridge, so with gates at σ(0) = 0.5 the initial prediction equals ridge's. This replaces the literal "B starts at the ridge solution" of #10. (§M3)
+33. **Arm E variants for M5:**
+    - E-lin (ridge) is the primary variant.
+    - E-dfa is the floor.
+    - E-gate runs only as a single-config ablation on w512/d1, labelled as such.
+    - E-mlp is deferred.
+
+    All other arms are unchanged. (§M5)
+34. **M3 review additions:**
+    - Linearizability check on layers 1–4: Jacobian variability `‖J_l(x) − E[J_l]‖_F / ‖E[J_l]‖_F` over 512 held-out samples (median and IQR).
+    - Ridge vs mean-direction baseline: credit cosine and gradient cosine at n = 16.
+    - The teacher's affine-fit R² (rungs 3 and 4, scored on val).
+    - A staleness horizon censored at 400 is reported as censored, not as a failure (#31 (d)).
+
+    (§M3)
