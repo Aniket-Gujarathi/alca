@@ -25,6 +25,9 @@ class TaskConfig:  # §3.3
     buffer_size: int = 1024       # replay buffer M (FIFO)
     n_val: int = 2048
     n_test: int = 4096
+    n_retention_pairs: int = 2048 # per unshifted component; reporting only (like the test set)
+    teacher_hidden_f: int = 32    # hidden width of f_k (§7 #12)
+    teacher_hidden_gh: int = 64   # hidden width of g and h (§7 #12)
     seed: int = 0
 
 
