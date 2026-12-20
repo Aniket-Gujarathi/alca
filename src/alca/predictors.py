@@ -12,21 +12,22 @@ import torch
 from torch import nn
 
 from alca.credit import safe_cos
+from alca.flops import adam_fit, pred_forward, ridge_fit
 
 BETA = 0.1
 
 
 # ---------------------------------------------------------------- sizing / FLOPs
 def flops_linear_pred(d_l: int, d_out: int) -> int:
-    return 2 * d_out * d_l
+    return pred_forward("ridge", d_l, d_out)
 
 
 def flops_gated(d_l: int, d_out: int, H: int) -> int:
-    return 2 * d_out * d_l + 4 * d_l * H
+    return pred_forward("gated", d_l, d_out, H)
 
 
 def flops_mlp(d_l: int, d_out: int, H: int) -> int:
-    return 2 * H * (d_l + d_out) + 2 * H * d_l
+    return pred_forward("mlp", d_l, d_out, H)
 
 
 def size_under_cap(kind: str, d_l: int, d_out: int, cap: float) -> int:
@@ -148,18 +149,17 @@ def fit_ridge(E_tr, D_tr, E_ho, D_ho, mask_ho, alphas):
         loss = fit_loss(E_ho @ B, D_ho, mask_ho).item()
         if best is None or loss < best[1]:
             best = (B, loss, a)
-    n_ho = E_ho.shape[0]
-    flops = (2 * n * d_out * d_out + 2 * n * d_out * d_l
-             + len(alphas) * (round(2 / 3 * d_out ** 3) + 2 * d_out * d_out * d_l + 2 * n_ho * d_out * d_l))
+    cost = ridge_fit(n, E_ho.shape[0], d_out, d_l, len(alphas))
+    flops = cost["total"]
     return best[0], {"alpha": best[2], "ho_loss": best[1], "fit_flops": flops,
-                     "fit_flops_grid": flops}
+                     "fit_flops_grid": flops, "fit_elementwise": cost["elementwise"]}
 
 
 def fit_adam(module: nn.Module, tr, ho, lr: float, max_steps: int = 1000, eval_every: int = 25,
              patience: int = 200):
     """Full-batch Adam on the fit loss; early stopping on held-out loss (step 0 included).
-    tr/ho = (h, e, delta, mask). Returns (best module copy, info). FLOPs: 3·fwd per sample-step
-    for training, 1·fwd per sample per held-out evaluation."""
+    tr/ho = (h, e, delta, mask). Returns (best module copy, info). fit_flops: exact matmul count
+    (flops.adam_fit, M4); M3 summaries used the older 3·fwd-per-sample-step rule."""
     h, e, d, m = tr
     hh, eh, dh, mh = ho
     opt = torch.optim.Adam([p for p in module.parameters() if p.requires_grad], lr=lr)
@@ -179,7 +179,8 @@ def fit_adam(module: nn.Module, tr, ho, lr: float, max_steps: int = 1000, eval_e
         opt.step()
         step += 1
     module.load_state_dict(best_state)
-    fwd = module.flops()
-    flops = 3 * fwd * h.shape[0] * step + fwd * hh.shape[0] * n_evals
+    kind = "gated" if isinstance(module, GatedLinear) else "mlp"
+    cost = adam_fit(kind, h.shape[1], e.shape[1], module.H, h.shape[0], hh.shape[0], step, n_evals)
     return module, {"lr": lr, "ho_loss": best_loss, "best_step": best_step, "steps_run": step,
-                    "fit_flops": flops}
+                    "n_evals": n_evals, "fit_flops": cost["matmul"], "adam_flops": cost["optimizer"],
+                    "fit_elementwise": cost["elementwise"]}
