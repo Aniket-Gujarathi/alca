@@ -231,6 +231,15 @@ Details:
 - **Probe trigger for E (refresh):** re-probe and refit when (a) the slope of the online-batch-MSE EMA over the last W steps is ≥ 0 while that EMA is still above τ (a stall; stream data only, §7 #1), or (b) a max interval is reached (default 500 steps). Count every probe in the cost. Optional spot-check variant: an exact δ on 8 samples every S steps, with its cost counted, re-probing when cosine falls below c_min.
 - **Multiple selected layers in E:** layers are updated simultaneously from the same forward pass. Note that updating an upper selected layer makes the lower layers' predictors stale. Log cosine (diagnostic-only exact δ on a small held-out batch, cost **excluded** from the algorithm's budget and logged separately) every 25 steps.
 
+- **Notes from M3/M3b, not yet implemented [§7 #38]:**
+  - Both rung 3 (L = 6) and the hard config (rung 4, L = 8, g = 3; §7 #35–#37) are main settings.
+  - E-lin gets a refresh-interval sweep: fixed intervals plus the adaptive trigger, with every probe, fit and refresh counted.
+  - Credit error is reported as two separate parts:
+    - fit error: the cosine right after a probe
+    - staleness: the decline since the last probe
+  - **E-hybrid arm (pre-registered, not implemented yet) [§7 #41]:** at each probe, fit ridge per selected layer on the 80% split and score it on the 20% held-out split (median gradient cosine over n = 16 batches drawn from the held-out split). Selected layers with held-out ridge gradient cosine ≥ c_h = 0.7 get ridge local updates; the remaining selected layers get exact gradients via partial backward, down to the lowest such layer. All probe, fit, inference, backward and update costs are charged as usual. Reported alongside E-lin and D on rung 3 and the hard config.
+  - On the hard config, batch-16 exact gradients are noise-dominated, so end-to-end FLOPs-to-recover is the deciding metric [§7 #42].
+
 Per-run metrics (to `metrics.jsonl`):
 - **Data access:** environmental observations consumed, unique samples used for learning, total sample reuses (from the buffer), optimizer steps
 - steps_to_recover
@@ -270,8 +279,17 @@ Plots (`05_plot.py`), each with seed-variance bands:
 
 **Done when:** the plots and a short written summary (what held, what failed, what's uncertain) are produced. Stop.
 
-### Milestone 7 (later; only if I ask) — Recurring shifts and persistence
-Alternate B → B' → B → B'' and measure whether re-adaptation to a previously seen regime is cheaper than the first time, i.e., whether the knowledge persisted.
+### Milestone 7 — Recurring shifts and persistence (required; runs after M6) [§7 #39]
+Alternate B → B′ → B → B″ (a return to a previously seen regime, then a novel one).
+
+- **Weights are preserved across the complete sequence of operations:** no resets and no checkpoint reloads between phases. Buffer and controller state carry over as in deployment.
+- **Three distinct quantities, each measured directly:**
+  - **Retention:** performance on a previously learned regime *before any re-exposure*. For example, when B returns, measure the MSE on B before the first update. Compare it with the MSE on B at the end of its earlier training, and with an unexposed baseline.
+  - **Faster relearning (savings):** learning FLOPs and steps to recover when B returns. Compare against learning a *novel* regime of matched difficulty at the same point in the sequence (a matched-control shift).
+  - **Forward transfer:** the cost to recover on the novel B″. Compare against learning B″ (or B′) directly from the original pretrained checkpoint.
+- **Faster relearning does not prove retention.** Savings can come from better-conditioned weights or shared features. Retention is claimed only from the pre-re-exposure measurement, and savings only relative to the matched novel-regime control.
+- **Baselines:** compare learning performance and computational expenditure, on the same cost ledger as M4/M5, against conventional continual-learning baselines. The specific set is proposed in the M7 plan for approval. Candidates: sequential fine-tuning with full backprop (arms A/B), experience replay from the shared buffer, and a regularization-based method (EWC or L2-to-anchor).
+- **Settings:** rung 3 and the hard config (§7 #38).
 
 ---
 
@@ -412,3 +430,64 @@ These decisions resolve the issues raised in the M0 review. Sections marked `[§
     - A staleness horizon censored at 400 is reported as censored, not as a failure (#31 (d)).
 
     (§M3)
+
+### H. M3b: hard configuration (rule pre-registered before any M3b run)
+35. **Teacher gain and the hard configuration.**
+    - **Gain:** `TaskConfig.teacher_gain = g` (default 1; g = 1 leaves every earlier result bit-identical). Every teacher MLP (f_k, g, h) becomes `W_2 tanh(g·(W_1 z + b_1)) + b_2`.
+    - **Hard configuration:** rung 4, L = 8, w = 512, d_out = 16, seeds 0 and 1.
+    - **Gain selection:** the smallest g ∈ {2, 3, 4, 6} for which the rung-4, d_out = 16 teacher's affine-fit R² (scored on val, as in #34) is ≤ 0.6 both before and after the shift, for both seeds. If no g qualifies, stop and report.
+    - **Pretraining criterion:** the M2 recipe must reach a normalized pre-shift test MSE ≤ 5% on both seeds. If it doesn't, stop and report: the configuration would then test a pretraining failure rather than credit.
+    - **If both pass:** run the full M3 diagnostic (all 4 predictors, staleness, break-even) and the #34 linearizability check. Gate 1 criteria (#31) are judged on layers 1..L−2 = 1–6.
+    - **Questions answered:** does ridge degrade relative to rung 3 / L = 6, and does gated-linear's advantage over ridge grow?
+36. **M3b pretraining budget and fallbacks** (decided after the first M3b pretraining run, before any rerun).
+    - **First run:** the M2 recipe hit its 30k-step cap while still improving (12–18% per 2,000 steps). Normalized test MSE was 9.2% (seed 0) and 9.6% (seed 1), so it failed #35's ≤ 5% criterion.
+    - **For M3b only:** the pretraining cap is 100k steps, with the same plateau rule.
+    - **Pre-registered fallbacks, applied in order:**
+      1. If ≤ 5% still fails, rerun once with the same cap plus cosine lr decay from 1e-3 to 1e-5 over the final 30% of steps.
+      2. If that also fails, use g = 2 (linear R² ≈ 0.64, labelled "moderate, misses the 0.6 target"), recorded as a deviation from #35.
+    - **Second run** (100k cap, plateau rule): stopped on plateau at 33,000 and 45,250 steps, with normalized test MSE 8.3% and 5.6%, so it failed. Fallback 1 is therefore applied.
+    - **Fallback 1 as run (an interpretation, recorded before running):** a fixed 100k-step schedule. Constant lr 1e-3 for steps 0–70k, then cosine decay to 1e-5 over steps 70k–100k, with the plateau rule disabled. With the rule active, it would stop before the decay starts, at about 35–45k steps.
+    - **Fallback 1 result:** normalized test MSE 1.13% (seed 0) and 1.08% (seed 1), so it passes. Caveat: these checkpoints were trained with lr decay, unlike the rung-3 checkpoints (constant lr).
+37. **M3b results.** All seed-averaged; details in `results/summaries/m3b_{credit,control_credit,additions}.json`.
+    - **Provenance:** #35 and #36 (the rule, fallbacks and the fallback-1 interpretation) were written into PLAN.md before the corresponding runs, but committed only after them, together with these results.
+    - **Hard config** (rung 4, L = 8, w512, d16, g = 3; layers 1–6):
+      - Jacobian variability: 0.74–3.0.
+      - Ridge gradient cosine (n = 16): 0.29–0.69, mean 0.52. Ridge degrades.
+      - Gated − ridge margin: mean +0.026; ≥ 0.1 only at layer 6. The advantage grows only near the top.
+      - MLP: beats ridge at layers 5–6 and is worse at layers 1–4.
+      - Gate 1, gated-linear: (a) 1/6, (b) 2/6, (c) 3/6 (2/6 with the η grid extended to 1e-5), (d) 0/6 (3 censored, 3 failed).
+      - Gate 1, MLP: (a) 1/6, (b) 6/6, (c) 6/6, (d) 0/6.
+      - One-step η grid: the pre-registered grid (1e-3..1e2) put exact's best η at the lower edge in 5 of 12 rows. The labelled extension to 1e-5 changed only layer 4.
+    - **Control** (same architecture, g = 1, fallback-1 recipe):
+      - Pretraining: normalized test MSE 0.15–0.16%.
+      - Jacobian variability: 0.21–0.60.
+      - Ridge gradient cosine: 0.82–0.975, mean 0.904, close to rung 3 (means 0.875–0.956).
+      - Gated − ridge margin: mean +0.008.
+      - So the degradation is caused by the teacher gain, not by rung 4 or L = 8.
+    - **Ridge one-step on the hard config** (reduction as a fraction of exact's, best η):
+      - Layers 1–2: 1.66 and 0.85, with loss reduction per FLOP 81× and 5× exact's.
+      - Layers 3–6: −0.03 to 0.49, with per-FLOP below exact's at layers 3, 5, 6 and 1.9× at layer 4.
+    - **MLP vs exact anomaly** (cosine with the full 2,048-sample gradient):
+      - Exact batch-16 gradients align poorly with the full gradient on the hard config: 0.13–0.73.
+      - At layers 3–5, the MLP's batch-16 updates align better than exact's (e.g. layer 5: 0.60–0.62 vs 0.46–0.59). The denoising explanation is supported there.
+      - At layers 1–2 they align worse (0.09–0.17 vs 0.13–0.20), so the MLP's one-step advantage at layers 1–2 stays unexplained.
+    - **Fit error vs staleness for ridge** (mean over gate layers):
+      - Rung 3 and control: fit error 0.03–0.18. Staleness Δ400 is +0.02–0.10 in variant (i) and +0.24–0.35 in variant (ii).
+      - Hard config: fit error 0.44. Staleness is +0.07 (i) and +0.05 (ii).
+      - Refresh can address rung-3 staleness when upper layers adapt, but not the hard config's fit error.
+      - The MLP goes stale fastest in every setting.
+
+### I. Scope notes after M3b
+38. **M5 settings and E-lin refresh** (notes for M5, not yet implemented):
+    - Main settings: rung 3 (L = 6) and the hard config (rung 4, L = 8, g = 3).
+    - E-lin refresh-interval sweep: fixed intervals plus the adaptive trigger, with all costs counted.
+    - Fit error and staleness are reported separately. (§M5)
+39. **Milestone 7 is required** and runs after M6. It distinguishes retention, faster relearning and forward transfer; preserves weights across the whole sequence; and compares compute and performance against conventional continual-learning baselines. Faster relearning is not taken as proof of retention. (§M7)
+40. **No other scope changes:** no new predictor architectures and no new plasticity mechanisms before the M5 results.
+41. **E-hybrid arm** (pre-registered, not implemented yet; a combination of the existing ridge predictor and exact partial backward, so not a new architecture under #40):
+    - At each probe, ridge is fitted per selected layer on the 80% split and scored on the 20% held-out split: median gradient cosine over n = 16 batches drawn from the held-out split.
+    - Selected layers with held-out ridge gradient cosine ≥ c_h get ridge local updates. c_h = 0.7, pre-registered.
+    - The remaining selected layers get exact gradients via partial backward, down to the lowest such layer. If every selected layer passes, there is no backward.
+    - All probe, fit, inference, backward and update costs are charged as usual (§M4 ledger).
+    - Reported alongside E-lin and D on both rung 3 and the hard config. (§M5)
+42. **Batch-exact gradients are noise-dominated on the hard config.** The batch-16 exact gradient has cosine 0.13–0.73 with the 2,048-sample exact gradient (#37). Gate 1 cosines measured against batch-exact therefore understate denoising predictors there. End-to-end learning FLOPs-to-recover in M5 is the deciding metric. (§M5)
