@@ -237,7 +237,7 @@ Details:
   - Credit error is reported as two separate parts:
     - fit error: the cosine right after a probe
     - staleness: the decline since the last probe
-  - **E-hybrid arm (pre-registered, not implemented yet) [§7 #41]:** at each probe, fit ridge per selected layer on the 80% split and score it on the 20% held-out split (median gradient cosine over n = 16 batches drawn from the held-out split). Selected layers with held-out ridge gradient cosine ≥ c_h = 0.7 get ridge local updates; the remaining selected layers get exact gradients via partial backward, down to the lowest such layer. All probe, fit, inference, backward and update costs are charged as usual. Reported alongside E-lin and D on rung 3 and the hard config.
+  - **E-hybrid arm (pre-registered, not implemented yet) [§7 #41]:** at each probe, fit ridge per selected layer on the 80% split and score it on the 20% held-out split (median gradient cosine over n = 16 batches drawn from the held-out split). Let s_exact be the lowest selected layer whose held-out ridge gradient cosine is < c_h = 0.7. Every selected layer ≥ s_exact gets exact credit via partial backward down to s_exact; ridge local updates are used only for qualifying selected layers below s_exact. No failing layer → pure E-lin; lowest selected layer fails → pure D. All probe, fit, inference, backward and update costs are charged as usual. Reported alongside E-lin and D on rung 3 and the hard config.
   - On the hard config, batch-16 exact gradients are noise-dominated, so end-to-end FLOPs-to-recover is the deciding metric [§7 #42].
 
 Per-run metrics (to `metrics.jsonl`):
@@ -486,8 +486,11 @@ These decisions resolve the issues raised in the M0 review. Sections marked `[§
 40. **No other scope changes:** no new predictor architectures and no new plasticity mechanisms before the M5 results.
 41. **E-hybrid arm** (pre-registered, not implemented yet; a combination of the existing ridge predictor and exact partial backward, so not a new architecture under #40):
     - At each probe, ridge is fitted per selected layer on the 80% split and scored on the 20% held-out split: median gradient cosine over n = 16 batches drawn from the held-out split.
-    - Selected layers with held-out ridge gradient cosine ≥ c_h get ridge local updates. c_h = 0.7, pre-registered.
-    - The remaining selected layers get exact gradients via partial backward, down to the lowest such layer. If every selected layer passes, there is no backward.
+    - A selected layer *qualifies* if its held-out ridge gradient cosine is ≥ c_h. c_h = 0.7, pre-registered.
+    - s_exact = the lowest selected layer that does not qualify. Every selected layer ≥ s_exact gets exact credit via partial backward down to s_exact; that backward reaches them anyway, so exact credit costs them only their weight-gradient.
+    - Ridge local updates are used only for qualifying selected layers below s_exact.
+    - If every selected layer qualifies, the arm is pure E-lin (no backward). If the lowest selected layer does not qualify, it is pure D.
+    - Corrected after M4: the first version sent every qualifying layer to ridge, even above s_exact.
     - All probe, fit, inference, backward and update costs are charged as usual (§M4 ledger).
     - Reported alongside E-lin and D on both rung 3 and the hard config. (§M5)
 42. **Batch-exact gradients are noise-dominated on the hard config.** The batch-16 exact gradient has cosine 0.13–0.73 with the 2,048-sample exact gradient (#37). Gate 1 cosines measured against batch-exact therefore understate denoising predictors there. End-to-end learning FLOPs-to-recover in M5 is the deciding metric. (§M5)
