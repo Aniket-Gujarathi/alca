@@ -1,0 +1,58 @@
+{
+  "pretrain": {
+    "batch_size": 256,
+    "lr": 0.001,
+    "eval_every": 250,
+    "plateau_window": 2000,
+    "plateau_tol": 0.01,
+    "max_steps": 100000,
+    "chunk_batches": 100,
+    "decay_frac": 0.3,
+    "lr_final": 1e-05,
+    "use_plateau": 0
+  },
+  "rows": [
+    {
+      "name": "r4_L8_w512_d16_s0",
+      "rung": 4,
+      "n_layers": 8,
+      "width": 512,
+      "d_out": 16,
+      "seed": 0,
+      "steps": 100000,
+      "stop_reason": "max_steps",
+      "final_val_mse": 0.0002791894366964698,
+      "best_val_mse": 0.00027862656861543655,
+      "wall_clock_s": 174.74024443799863,
+      "ms_per_step": 1.7474024443799863,
+      "peak_mem_mb": 177.49560546875,
+      "val_mse_pre": 0.0002791894366964698,
+      "test_mse_pre": 0.00027869391487911344,
+      "val_mse_post_at_t0": 0.09944489598274231,
+      "var_y_pre": 0.16998769342899323,
+      "val_mse_pre_norm": 0.0016424097007533783,
+      "test_mse_pre_norm": 0.001639494655508863
+    },
+    {
+      "name": "r4_L8_w512_d16_s1",
+      "rung": 4,
+      "n_layers": 8,
+      "width": 512,
+      "d_out": 16,
+      "seed": 1,
+      "steps": 100000,
+      "stop_reason": "max_steps",
+      "final_val_mse": 0.0002254747087135911,
+      "best_val_mse": 0.00022498390171676874,
+      "wall_clock_s": 180.65187940500618,
+      "ms_per_step": 1.8065187940500618,
+      "peak_mem_mb": 177.49560546875,
+      "val_mse_pre": 0.0002254747087135911,
+      "test_mse_pre": 0.0002243531635031104,
+      "val_mse_post_at_t0": 0.12272679805755615,
+      "var_y_pre": 0.1526627093553543,
+      "val_mse_pre_norm": 0.0014769468566731099,
+      "test_mse_pre_norm": 0.0014696003002336452
+    }
+  ]
+}

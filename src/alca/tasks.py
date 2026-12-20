@@ -33,8 +33,12 @@ def init_mlp2(d_in: int, d_hidden: int, d_out: int, gen: torch.Generator) -> dic
             "W2": _normal((d_out, d_hidden), d_hidden, gen), "b2": torch.zeros(d_out)}
 
 
-def mlp2(p: dict, z: torch.Tensor) -> torch.Tensor:
-    return torch.tanh(z @ p["W1"].T + p["b1"]) @ p["W2"].T + p["b2"]
+def mlp2(p: dict, z: torch.Tensor, gain: float = 1.0) -> torch.Tensor:
+    """W2 tanh(gain·(W1 z + b1)) + b2. gain == 1 skips the multiply (bit-identical to the original)."""
+    pre = z @ p["W1"].T + p["b1"]
+    if gain != 1.0:
+        pre = gain * pre
+    return torch.tanh(pre) @ p["W2"].T + p["b2"]
 
 
 @dataclass
@@ -45,6 +49,7 @@ class Teacher:
     U: list | None     # rung 2: K matrices (d_out, m)
     g: dict | None     # rungs 3, 4
     h: dict | None     # rung 4
+    gain: float = 1.0  # teacher_gain (§7 #35)
 
 
 def make_teacher(cfg: TaskConfig) -> Teacher:
@@ -64,7 +69,7 @@ def make_teacher(cfg: TaskConfig) -> Teacher:
     else:
         g = init_mlp2(K * m, cfg.teacher_hidden_gh, m, gen("g4"))
         h = init_mlp2(m, cfg.teacher_hidden_gh, cfg.d_out, gen("h4"))
-    return Teacher(cfg.rung, cfg.d_in, f, U, g, h)
+    return Teacher(cfg.rung, cfg.d_in, f, U, g, h, cfg.teacher_gain)
 
 
 def split_components(x: torch.Tensor, d_in: int) -> list[torch.Tensor]:
@@ -74,15 +79,15 @@ def split_components(x: torch.Tensor, d_in: int) -> list[torch.Tensor]:
 def component_contributions(t: Teacher, x: torch.Tensor) -> list[torch.Tensor]:
     """Rung 2 only: the K additive terms U_k f_k(x_k)."""
     assert t.rung == 2
-    return [mlp2(fk, xk) @ Uk.T for fk, Uk, xk in zip(t.f, t.U, split_components(x, t.d_in))]
+    return [mlp2(fk, xk, t.gain) @ Uk.T for fk, Uk, xk in zip(t.f, t.U, split_components(x, t.d_in))]
 
 
 def teacher_forward(t: Teacher, x: torch.Tensor) -> torch.Tensor:
     if t.rung == 2:
         return torch.stack(component_contributions(t, x)).sum(0)
-    z = torch.cat([mlp2(fk, xk) for fk, xk in zip(t.f, split_components(x, t.d_in))], dim=-1)
-    y = mlp2(t.g, z)
-    return y if t.rung == 3 else mlp2(t.h, y)
+    z = torch.cat([mlp2(fk, xk, t.gain) for fk, xk in zip(t.f, split_components(x, t.d_in))], dim=-1)
+    y = mlp2(t.g, z, t.gain)
+    return y if t.rung == 3 else mlp2(t.h, y, t.gain)
 
 
 def shift_teacher(t: Teacher, cfg: TaskConfig) -> Teacher:

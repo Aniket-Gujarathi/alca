@@ -120,3 +120,21 @@ def test_overlap_not_implemented():
     with pytest.raises(NotImplementedError):
         make_teacher(TaskConfig(overlap=0.5))
 
+
+
+def test_gain_one_reproduces_m1_stats_exactly():
+    """teacher_gain = 1 must leave M1 results bit-identical (§7 #35)."""
+    import json
+    from pathlib import Path
+    from alca.tasks import teacher_stats
+    ref = json.loads((Path(__file__).resolve().parents[1] / "results/summaries/m1_teacher_stats.json").read_text())
+    for row in ref["rows"][:6] + ref["rows"][-6:]:
+        new = teacher_stats(TaskConfig(rung=row["rung"], d_out=row["d_out"], seed=row["seed"]))
+        assert new == row
+
+
+def test_gain_changes_teacher():
+    cfg = TaskConfig(rung=4, **SMALL)
+    a = make_task(cfg)
+    b = make_task(replace(cfg, teacher_gain=3.0))
+    assert torch.equal(a.val.x, b.val.x) and not torch.equal(a.val.y_pre, b.val.y_pre)

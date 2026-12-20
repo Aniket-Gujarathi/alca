@@ -89,3 +89,15 @@ def test_plateau_rule_stops():
     batches = fresh_batches(cfg, task.pre, "pretrain", pcfg.batch_size, pcfg.chunk_batches, "cpu")
     res = train_adam_plateau(model, batches, task.val.x, task.val.y_pre, pcfg)
     assert res["stop_reason"] == "plateau" and res["steps"] == 40
+
+
+def test_cosine_decay_fixed_schedule_runs_to_cap():
+    """decay_frac > 0 with use_plateau = 0 runs exactly max_steps (lr = 0 so nothing improves)."""
+    cfg = TaskConfig(rung=3, d_out=1, T_pre=1, T_max=1)
+    task = make_task(cfg)
+    pcfg = PretrainConfig(lr=0.0, lr_final=0.0, eval_every=10, plateau_window=40, max_steps=100,
+                          chunk_batches=5, batch_size=8, decay_frac=0.3, use_plateau=0)
+    model = MLP(D_IN, 16, 1, 3, seed=0)
+    batches = fresh_batches(cfg, task.pre, "pretrain", pcfg.batch_size, pcfg.chunk_batches, "cpu")
+    res = train_adam_plateau(model, batches, task.val.x, task.val.y_pre, pcfg)
+    assert res["stop_reason"] == "max_steps" and res["steps"] == 100

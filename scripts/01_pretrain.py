@@ -23,7 +23,8 @@ from alca.utils import (REPO_ROOT, CudaTimer, JsonlLogger, get_device, make_run_
 
 
 def run_name(t: TaskConfig, m: ModelConfig) -> str:
-    return f"r{t.rung}_L{m.n_layers}_w{m.width}_d{t.d_out}_s{t.seed}"
+    g = "" if t.teacher_gain == 1.0 else f"_g{t.teacher_gain:g}"   # original names unchanged at g = 1
+    return f"r{t.rung}_L{m.n_layers}_w{m.width}_d{t.d_out}{g}_s{t.seed}"
 
 
 def pretrain_one(tcfg: TaskConfig, mcfg: ModelConfig, pcfg: PretrainConfig, device, dry: bool) -> dict:
@@ -65,6 +66,8 @@ def main():
     p.add_argument("--widths", type=int, nargs="+", default=[128, 512])
     p.add_argument("--d_outs", type=int, nargs="+", default=[1, 16])
     p.add_argument("--seeds", type=int, nargs="+", default=[0, 1])
+    p.add_argument("--teacher_gain", type=float, default=1.0)
+    p.add_argument("--tag", default="m2_pretrain", help="summary file name")
     p.add_argument("--dry", action="store_true", help="no checkpoints, no summary file")
     add_dataclass_args(p, PretrainConfig)
     args = p.parse_args()
@@ -80,7 +83,7 @@ def main():
             for w in args.widths:
                 for d in args.d_outs:
                     for s in args.seeds:
-                        tcfg = TaskConfig(rung=r, d_out=d, seed=s)
+                        tcfg = TaskConfig(rung=r, d_out=d, seed=s, teacher_gain=args.teacher_gain)
                         row = pretrain_one(tcfg, ModelConfig(n_layers=L, width=w), pcfg, device, args.dry)
                         rows.append(row)
                         print(f"{row['name']:<20} {row['steps']:>6} {row['stop_reason']:>9} "
@@ -89,7 +92,7 @@ def main():
                               f"{row['test_mse_pre_norm']:>9.4f} {row['val_mse_post_at_t0']:>11.5f}",
                               flush=True)
     if not args.dry:
-        out = REPO_ROOT / "results" / "summaries" / "m2_pretrain.json"
+        out = REPO_ROOT / "results" / "summaries" / f"{args.tag}.json"
         out.write_text(json.dumps({"pretrain": to_dict(pcfg), "rows": rows}, indent=2) + "\n")
         print(f"wrote {out.relative_to(REPO_ROOT)}")
 

@@ -13,6 +13,7 @@ import argparse
 import copy
 import json
 import math
+import re
 import sys
 import time
 from pathlib import Path
@@ -53,6 +54,29 @@ def q(t: torch.Tensor) -> dict:
     t = t.float()
     return {"median": t.median().item(), "q25": t.quantile(0.25).item(),
             "q75": t.quantile(0.75).item(), "mean": t.mean().item()}
+
+
+NAME_RE = re.compile(r"r(?P<rung>\d)_L(?P<L>\d+)_w(?P<w>\d+)_d(?P<d>\d+)(?:_g(?P<g>[\d.]+))?_s(?P<s>\d+)")
+
+
+def parse_name(name: str) -> dict:
+    d = NAME_RE.fullmatch(name).groupdict()
+    return {"rung": int(d["rung"]), "L": int(d["L"]), "width": int(d["w"]), "d_out": int(d["d"]),
+            "gain": float(d["g"]) if d["g"] else 1.0, "seed": int(d["s"])}
+
+
+def group_of(name: str) -> str:
+    """Config name without the seed: the unit that Gate 1 averages over."""
+    return name.rsplit("_s", 1)[0]
+
+
+def groups_in(rows) -> list:
+    gs = {group_of(r["config"]) for r in rows if "config" in r}
+    return sorted(gs, key=lambda g: tuple(parse_name(g + "_s0")[k] for k in ("rung", "L", "width", "d_out", "gain")))
+
+
+def gate_layers(group: str) -> range:
+    return range(1, parse_name(group + "_s0")["L"] - 1)      # layers 1..L−2 (§7 #8)
 
 
 def draw(cfg, teacher, name, n):
@@ -328,43 +352,44 @@ def plot_vs_layer(rows, kind, n, path, ylabel):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
-    fig, axes = plt.subplots(2, 2, figsize=(10, 7), sharex=True, sharey=True)
-    for i, d in enumerate((1, 16)):
-        for j, w in enumerate((128, 512)):
-            ax = axes[i, j]
-            _style(ax)
-            ax.axvspan(4.5, 5.5, color="#f2f2f2", zorder=0)
-            ax.text(5, -0.17, "L−1\n(trivial)", ha="center", fontsize=7, color=INK2)
-            series = list(PREDS) + (["mean_dir"] if kind == "credit" else [])
-            for p in series:
-                xs, ms, lo, hi = [], [], [], []
-                for l in range(1, 6):
-                    sel = [r for r in rows if r["kind"] == kind and r["pred"] == p and r["width"] == w
-                           and r["d_out"] == d and r["layer"] == l and r["n_p"] == 256
-                           and (n is None or r.get("n") == n)]
-                    v = [(r["median"] if kind == "credit" else r["cos"]["median"]) for r in sel]
-                    st = _seed_stats(v)
-                    if st:
-                        xs.append(l); ms.append(st[0]); lo.append(st[0] - st[1]); hi.append(st[2] - st[0])
-                if not xs:
-                    continue
-                if p == "mean_dir":
-                    ax.plot(xs, ms, color=REF_GRAY, linestyle="--", linewidth=1.5, label="mean direction (ref.)")
-                else:
-                    ax.errorbar(xs, ms, yerr=[lo, hi], color=COL[p], marker=MRK[p], markersize=6,
-                                linewidth=2, capsize=3, label=p)
-            ax.set_title(f"w = {w}, d_out = {d}", fontsize=10, color=INK)
-            ax.set_ylim(-0.2, 1.02)
-            ax.set_xticks(range(1, 6))
-            if i == 1:
-                ax.set_xlabel("hidden layer l", fontsize=9, color=INK2)
-            if j == 0:
-                ax.set_ylabel(ylabel, fontsize=9, color=INK2)
-    h, lab = axes[1, 1].get_legend_handles_labels()
+    grps = groups_in(rows)
+    ncol = 2 if len(grps) > 1 else 1
+    nrow = math.ceil(len(grps) / ncol)
+    fig, axes = plt.subplots(nrow, ncol, figsize=(max(5 * ncol, 8), 3.5 * nrow + 0.5), sharey=True, squeeze=False)
+    for idx, grp in enumerate(grps):
+        ax = axes[idx // ncol][idx % ncol]
+        _style(ax)
+        Lm1 = parse_name(grp + "_s0")["L"] - 1
+        ax.axvspan(Lm1 - 0.5, Lm1 + 0.5, color="#f2f2f2", zorder=0)
+        ax.text(Lm1, -0.17, "L−1\n(trivial)", ha="center", fontsize=7, color=INK2)
+        series = list(PREDS) + (["mean_dir"] if kind == "credit" else [])
+        for p in series:
+            xs, ms, lo, hi = [], [], [], []
+            for l in range(1, Lm1 + 1):
+                sel = [r for r in rows if r["kind"] == kind and r["pred"] == p and group_of(r["config"]) == grp
+                       and r["layer"] == l and r["n_p"] == 256 and (n is None or r.get("n") == n)]
+                st = _seed_stats([(r["median"] if kind == "credit" else r["cos"]["median"]) for r in sel])
+                if st:
+                    xs.append(l); ms.append(st[0]); lo.append(st[0] - st[1]); hi.append(st[2] - st[0])
+            if not xs:
+                continue
+            if p == "mean_dir":
+                ax.plot(xs, ms, color=REF_GRAY, linestyle="--", linewidth=1.5, label="mean direction (ref.)")
+            else:
+                ax.errorbar(xs, ms, yerr=[lo, hi], color=COL[p], marker=MRK[p], markersize=6,
+                            linewidth=2, capsize=3, label=p)
+        ax.set_title(grp, fontsize=10, color=INK)
+        ax.set_ylim(-0.2, 1.02)
+        ax.set_xticks(range(1, Lm1 + 1))
+        ax.set_xlabel("hidden layer l", fontsize=9, color=INK2)
+        ax.set_ylabel(ylabel, fontsize=9, color=INK2)
+    for idx in range(len(grps), nrow * ncol):
+        axes[idx // ncol][idx % ncol].axis("off")
+    h, lab = axes[0][0].get_legend_handles_labels()
     fig.legend(h, lab, loc="upper center", ncol=5, frameon=False, fontsize=9)
-    fig.text(0.5, 0.005, "Rung 3, L = 6. Markers: mean over seeds 0, 1; bars: seed min–max. "
-             "Layer L−1 is excluded from Gate 1 (§7 #8).", ha="center", fontsize=8, color=INK2)
-    fig.tight_layout(rect=(0, 0.02, 1, 0.95))
+    fig.text(0.5, 0.005, "Markers: mean over seeds 0, 1; bars: seed min–max. Layer L−1 is excluded from "
+             "Gate 1 (§7 #8).", ha="center", fontsize=8, color=INK2)
+    fig.tight_layout(rect=(0, 0.03, 1, 0.93))
     fig.savefig(path, dpi=130)
     plt.close(fig)
 
@@ -373,17 +398,22 @@ def plot_staleness(rows, gate, path):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
-    cfgs = [(w, d) for w in (128, 512) for d in (1, 16)]
-    fig, axes = plt.subplots(len(cfgs), 4, figsize=(14, 12), sharex=True, sharey=True)
+    grps = groups_in(rows)
+    ncol = max(len(gate_layers(g)) for g in grps)
+    fig, axes = plt.subplots(len(grps), ncol, figsize=(3.5 * ncol, 3 * len(grps) + 0.8), sharey=True, squeeze=False)
     xpos = {k: i for i, k in enumerate(STALE_KS)}
-    for i, (w, d) in enumerate(cfgs):
-        for j, l in enumerate((1, 2, 3, 4)):
-            ax = axes[i, j]
+    for i, grp in enumerate(grps):
+        for j in range(ncol):
+            ax = axes[i][j]
+            l = j + 1
+            if l not in gate_layers(grp):
+                ax.axis("off")
+                continue
             _style(ax)
             for p in ("ridge", "gated", "mlp"):
                 for variant, ls in (("i", "-"), ("ii", ":")):
-                    st = [r for r in rows if r["kind"] == "stale" and r["variant"] == variant and r["width"] == w
-                          and r["d_out"] == d and r["layer"] == l]
+                    st = [r for r in rows if r["kind"] == "stale" and r["variant"] == variant
+                          and group_of(r["config"]) == grp and r["layer"] == l]
                     ys = []
                     for k in STALE_KS:
                         v = _seed_stats([s["curve"].get(str(k), {}).get(f"cos_{p}") for s in st])
@@ -393,7 +423,7 @@ def plot_staleness(rows, gate, path):
                             label=f"{p} ({'(i) layer l only' if variant == 'i' else '(ii) layers l..L'})")
             txt = []
             for p in ("gated", "mlp"):
-                g = [r for r in gate if r["width"] == w and r["d_out"] == d and r["layer"] == l and r["pred"] == p]
+                g = [r for r in gate if r["group"] == grp and r["layer"] == l and r["pred"] == p]
                 if g and g[0].get("n_be") is not None:
                     hz = g[0]["horizon"]
                     hzs = ("n/a" if hz is None else
@@ -403,19 +433,16 @@ def plot_staleness(rows, gate, path):
             ax.set_ylim(-0.1, 1.02)
             ax.set_xticks(range(len(STALE_KS)))
             ax.set_xticklabels([str(k) for k in STALE_KS])
-            if i == 0:
-                ax.set_title(f"layer {l}", fontsize=10, color=INK)
+            ax.set_title(f"layer {l}", fontsize=9, color=INK)
             if j == 0:
-                ax.set_ylabel(f"w={w}, d_out={d}\nmedian credit cos", fontsize=8, color=INK2)
-            if i == len(cfgs) - 1:
-                ax.set_xlabel("exact-SGD steps since fit (k)", fontsize=8, color=INK2)
-    h, lab = axes[0, 0].get_legend_handles_labels()
+                ax.set_ylabel(f"{grp}\nmedian credit cos", fontsize=8, color=INK2)
+            ax.set_xlabel("exact-SGD steps since fit (k)", fontsize=8, color=INK2)
+    h, lab = axes[0][0].get_legend_handles_labels()
     fig.legend(h, lab, loc="upper center", ncol=3, frameon=False, fontsize=8)
     fig.text(0.5, 0.005, "Seed-mean median credit cosine of fixed (not refit) predictors. N_be: n=16 updates to "
              "repay chosen-lr fit FLOPs (grid: full lr grid). Horizon: last k with cos ≥ 90% of k=0, variant (i); "
-             "'censored' = still ≥ 90% at k=400, not a failure.",
-             ha="center", fontsize=7.5, color=INK2)
-    fig.tight_layout(rect=(0, 0.02, 1, 0.94))
+             "'censored' = still ≥ 90% at k=400, not a failure.", ha="center", fontsize=7.5, color=INK2)
+    fig.tight_layout(rect=(0, 0.02, 1, 1 - 0.6 / (3 * len(grps) + 0.8)))
     fig.savefig(path, dpi=130)
     plt.close(fig)
 
@@ -459,19 +486,21 @@ def print_tables(summary):
           f"all pass 1e-5: {all(r['pass_1e-5'] for r in jac)}")
     fmt = lambda v: "  —  " if v is None else (f"{v}" if isinstance(v, (bool, str)) else f"{v:.3g}")  # noqa: E731
     print("\nGate 1 (seed-averaged, n_p=256, n=16):")
-    print(f"{'w':>4} {'d':>3} {'l':>2} {'pred':>6} | {'gcos':>6} {'ridge':>6} {'dfa':>6} {'(a)':>5} | "
+    print(f"{'group':<20} {'l':>2} {'pred':>6} | {'gcos':>6} {'ridge':>6} {'dfa':>6} {'(a)':>5} | "
           f"{'red':>8} {'exact':>8} {'(b)':>5} | {'rpf':>8} {'exact':>8} {'(c)':>5} | "
           f"{'N_be':>6} {'grid':>7} {'hzn':>5} {'(d)':>5} {'d_grid':>6}")
     for g in gate:
         if g.get("status") == "infeasible":
-            print(f"{g['width']:>4} {g['d_out']:>3} {g['layer']:>2} {g['pred']:>6} | infeasible")
+            print(f"{g['group']:<20} {g['layer']:>2} {g['pred']:>6} | infeasible")
             continue
         hz = g["horizon"]
         hzs = "n/a" if hz is None else (f"{hz['horizon']}c" if hz["censored"] else str(hz["horizon"]))
-        print(f"{g['width']:>4} {g['d_out']:>3} {g['layer']:>2} {g['pred']:>6} | {g['gcos16']:>6.3f} "
+        print(f"{g['group']:<20} {g['layer']:>2} {g['pred']:>6} | {g['gcos16']:>6.3f} "
               f"{g['gcos16_ridge']:>6.3f} {g['gcos16_dfa']:>6.3f} {fmt(g['a']):>5} | {g['red_best']:>8.2e} "
               f"{g['red_best_exact']:>8.2e} {fmt(g['b']):>5} | {g['rpf']:>8.2e} {g['rpf_exact']:>8.2e} "
               f"{fmt(g['c']):>5} | {g['n_be']:>6.1f} {g['n_be_grid']:>7.1f} {hzs:>5} {fmt(g['d']):>5} {fmt(g['d_grid']):>6}")
+    if not any(r.get("config") == SWEEP_CONFIG for r in rows):
+        return
     print(f"\nProbe-size sweep ({SWEEP_CONFIG}): median credit cos / grad cos (n=16) / best-η ΔMSE (n=16)")
     for l in (1, 2, 3, 4):
         for p in ("ridge", "gated", "mlp"):
@@ -504,7 +533,7 @@ def linearizability(name: str) -> list:
     xh, yh = draw(tcfg, task.post, "m3_heldout", N_HELDOUT)
     Cp, Ch = exact_credit(model, xp, yp), exact_credit(model, xh, yh)
     out = []
-    for l in (1, 2, 3, 4):
+    for l in range(1, model.n_layers - 1):          # layers 1..L−2
         with torch.no_grad():
             J = vmap(jacrev(lambda v: tail_forward(model, l, v)))(Ch["h"][l][:N_JAC_VAR])  # (N, d_out, d_l)
         Jbar = J.mean(0)
@@ -522,7 +551,7 @@ def linearizability(name: str) -> list:
     return out
 
 
-def linear_r2(rungs=(3, 4), d_outs=(1, 16), seeds=(0, 1), n_fit=8192) -> list:
+def linear_r2(rungs=(3, 4), d_outs=(1, 16), seeds=(0, 1), n_fit=8192, gain: float = 1.0) -> list:
     """R² of the best affine fit y ≈ xW + b of the teacher (pre and post shift), fit by least squares
     on n_fit fresh samples (stream `m3_linr2`), scored on the validation set (sum over output dims).
     New in the M3 review (M1 did not compute it). Rung 4 is context for the 'hard config' proposal."""
@@ -530,12 +559,12 @@ def linear_r2(rungs=(3, 4), d_outs=(1, 16), seeds=(0, 1), n_fit=8192) -> list:
     for r in rungs:
         for d in d_outs:
             for s in seeds:
-                cfg = TaskConfig(rung=r, d_out=d, seed=s, T_pre=1, T_max=1)
+                cfg = TaskConfig(rung=r, d_out=d, seed=s, T_pre=1, T_max=1, teacher_gain=gain)
                 task = make_task(cfg)
                 x = sample_inputs(n_fit, cfg, make_generator(s, "m3_linr2"))
                 X = torch.cat([x, torch.ones(n_fit, 1)], 1).double()
                 Xv = torch.cat([task.val.x, torch.ones(task.val.x.shape[0], 1)], 1).double()
-                row = {"rung": r, "d_out": d, "seed": s}
+                row = {"rung": r, "d_out": d, "seed": s, "teacher_gain": gain}
                 for tag, t, yv in (("pre", task.pre, task.val.y_pre), ("post", task.post, task.val.y_post)):
                     W = torch.linalg.lstsq(X, teacher_forward(t, x).double()).solution
                     yv = yv.double()
@@ -548,7 +577,8 @@ def update_with_linearizability(path: Path) -> dict:
     summary = json.loads(path.read_text())
     rows = summary["rows"]
     lin = []
-    for name in CONFIGS:
+    names = sorted({r["config"] for r in rows if "config" in r})
+    for name in names:
         lin += linearizability(name)
     for r in lin:  # attach existing ridge/mean-dir numbers for side-by-side reporting
         sel = lambda kind, p, **kw: [x for x in rows if x["kind"] == kind and x["config"] == r["config"]  # noqa: E731
@@ -558,14 +588,15 @@ def update_with_linearizability(path: Path) -> dict:
         r["credit_cos_ridge"] = sel("credit", "ridge")[0]["median"]
         r["credit_cos_mean_dir"] = sel("credit", "mean_dir")[0]["median"]
     summary["linearizability"] = lin
-    summary["linear_r2"] = linear_r2()
+    keys = sorted({(parse_name(nm)["rung"], parse_name(nm)["d_out"], parse_name(nm)["gain"]) for nm in names})
+    summary["linear_r2"] = [r for (rg, d, g) in keys for r in linear_r2(rungs=(rg,), d_outs=(d,), gain=g)]
     summary["gate1"] = gate1(rows)          # recomputed: censored-horizon wording
     path.write_text(json.dumps(summary, indent=1, default=float) + "\n")
     return summary
 
 
 def print_linearizability(summary):
-    print("\nLinearizability (layers 1–4): Jacobian variability ‖J−E[J]‖_F/‖E[J]‖_F (median [IQR], 512 "
+    print("\nLinearizability (layers 1..L−2): Jacobian variability ‖J−E[J]‖_F/‖E[J]‖_F (median [IQR], 512 "
           "held-out), ridge vs mean-direction (credit cos | grad cos n=16)")
     print(f"{'config':<20} {'l':>2} {'jac_var med':>11} {'IQR':>15} | {'cred ridge':>10} {'cred mdir':>9} | "
           f"{'gcos ridge':>10} {'gcos mdir':>9}")
@@ -580,61 +611,187 @@ def print_linearizability(summary):
         print(f"  rung {r['rung']} d_out {r['d_out']:>2} seed {r['seed']}: {r['r2_pre']:.3f} / {r['r2_post']:.3f}")
 
 
+# ---------------------------------------------------------------- M3b review additions
+def onestep_table(rows, group):
+    """Item 1: per gate layer, seed-avg one-step ΔMSE as a fraction of exact (same-η, best-η) and
+    loss reduction per learning FLOP (best η), for ridge, gated, MLP and exact."""
+    out = []
+    for l in gate_layers(group):
+        rec = {"group": group, "layer": l}
+        def get(p):
+            return [r for r in rows if r["kind"] == "onestep" and group_of(r["config"]) == group
+                    and r["layer"] == l and r["pred"] == p and r["n"] == 16 and r["n_p"] == 256]
+        ex = get("exact")
+        ex_same = sum(-r["dmse_same"] for r in ex) / len(ex)
+        ex_best = sum(-r["dmse_best"] for r in ex) / len(ex)
+        rec["exact_red_best"] = ex_best
+        rec["exact_rpf"] = sum(r["red_per_flop_best"] for r in ex) / len(ex)
+        for p in ("ridge", "gated", "mlp"):
+            rs = get(p)
+            if not rs:
+                continue
+            rec[f"{p}_frac_same"] = (sum(-r["dmse_same"] for r in rs) / len(rs)) / ex_same
+            rec[f"{p}_frac_best"] = (sum(-r["dmse_best"] for r in rs) / len(rs)) / ex_best
+            rec[f"{p}_rpf"] = sum(r["red_per_flop_best"] for r in rs) / len(rs)
+        out.append(rec)
+    return out
+
+
+def popgrad_check(name: str) -> list:
+    """Item 3: cosine of each batch-16 update direction (exact, ridge, gated, MLP) with the full
+    2,048-sample exact gradient (L_mean over all held-out samples). Predictors are refit exactly as
+    in the diagnostic (deterministic)."""
+    model, meta = load_checkpoint(REPO_ROOT / "checkpoints" / f"{name}.pt", DEV)
+    tcfg = TaskConfig(**meta["task"])
+    task = make_task(tcfg).to(DEV)
+    dims, L = model.dims, model.n_layers
+    xp, yp = draw(tcfg, task.post, "m3_probe", N_PROBE_MAX)
+    xh, yh = draw(tcfg, task.post, "m3_heldout", N_HELDOUT)
+    Cp, Ch = exact_credit(model, xp, yp), exact_credit(model, xh, yh)
+    out = []
+    for l in range(1, L - 1):
+        preds = fit_predictors(Cp, l, dims, tcfg.d_out, 256, tcfg.seed)
+        d, a, hp, h, e = Ch["delta"][l], Ch["a"][l], Ch["h"][l - 1], Ch["h"][l], Ch["e"]
+        g_pop = flat_grad(*local_grad(d, a, hp))                      # full 2,048-sample gradient
+        nb = d.shape[0] // 16
+        sh = lambda t: t[:nb * 16].reshape(nb, 16, -1)  # noqa: E731
+        rec = {"config": name, "layer": l}
+        g_b = flat_grad(*local_grad(sh(d), sh(a), sh(hp)))
+        rec["exact_batch16"] = q(safe_cos(g_b, g_pop.expand_as(g_b)))
+        with torch.no_grad():
+            for k in ("ridge", "gated", "mlp"):
+                pm = preds[k][0]
+                if pm is None:
+                    continue
+                dh = pm(h, e)
+                gh = flat_grad(*local_grad(sh(dh), sh(a), sh(hp)))
+                rec[k] = q(safe_cos(gh, g_pop.expand_as(gh)))
+                rec[f"{k}_vs_batch"] = q(safe_cos(gh, g_b))
+                rec[f"{k}_pop_from_all"] = safe_cos(flat_grad(*local_grad(dh, a, hp))[None], g_pop[None]).item()
+        out.append(rec)
+    return out
+
+
+def fit_vs_stale(rows) -> list:
+    """Item 4: per group × gate layer × predictor × variant: cos right after a fresh fit (k=0; fit
+    error = 1 − cos0) and staleness = decline cos0 − cos_k for k = 25, 100, 400 (seed-avg)."""
+    out = []
+    for grp in groups_in(rows):
+        for l in gate_layers(grp):
+            for variant in ("i", "ii"):
+                st = [r for r in rows if r["kind"] == "stale" and r["variant"] == variant
+                      and group_of(r["config"]) == grp and r["layer"] == l]
+                for p in ("ridge", "gated", "mlp"):
+                    vals = {k: [s["curve"].get(str(k), {}).get(f"cos_{p}") for s in st] for k in STALE_KS}
+                    if not st or any(v is None for v in vals[0]):
+                        continue
+                    c = {k: (sum(v) / len(v) if v and all(x is not None for x in v) else None) for k, v in vals.items()}
+                    out.append({"group": grp, "layer": l, "pred": p, "variant": variant, "cos0": c[0],
+                                "fit_error": 1 - c[0],
+                                **{f"decline_{k}": (c[0] - c[k]) if c[k] is not None else None
+                                   for k in STALE_KS[1:]}})
+    return out
+
+
+def additions(hard: str, hard_ext: str, control: str, m3: str):
+    S = {k: json.loads(Path(v).read_text()) for k, v in
+         {"hard": hard, "hard_ext": hard_ext, "control": control, "m3": m3}.items()}
+    res = {"onestep_hard": onestep_table(S["hard"]["rows"], groups_in(S["hard"]["rows"])[0]),
+           "onestep_hard_ext_grid": onestep_table(S["hard_ext"]["rows"], groups_in(S["hard_ext"]["rows"])[0]),
+           "onestep_control": onestep_table(S["control"]["rows"], groups_in(S["control"]["rows"])[0]),
+           "popgrad_hard": [r for nm in sorted({r["config"] for r in S["hard"]["rows"] if "config" in r})
+                            for r in popgrad_check(nm)],
+           "fit_vs_stale": fit_vs_stale(S["m3"]["rows"]) + fit_vs_stale(S["hard"]["rows"])
+           + fit_vs_stale(S["control"]["rows"])}
+    out = REPO_ROOT / "results" / "summaries" / "m3b_additions.json"
+    out.write_text(json.dumps(res, indent=1, default=float) + "\n")
+    print(f"wrote {out.relative_to(REPO_ROOT)}")
+    return res
+
+
+
 # ---------------------------------------------------------------- Gate 1 criteria (§7 #31)
 def gate1(rows):
-    def get(kind, **kw):
-        return [r for r in rows if r["kind"] == kind and all(r.get(k) == v for k, v in kw.items())]
-
     def avg(vals):
         vals = [v for v in vals if v is not None]
         return sum(vals) / len(vals) if vals else None
 
     out = []
-    for w in (128, 512):
-        for d in (1, 16):
-            for l in (1, 2, 3, 4):
-                sel = dict(width=w, d_out=d, layer=l, n_p=256)
-                if not get("grad", **sel):
-                    continue  # config not in this run
-                gcos = {p: avg([r["cos"]["median"] for r in get("grad", n=16, pred=p, **sel)]) for p in PREDS}
-                one = {p: [r for r in get("onestep", n=16, pred=p, **sel)] for p in PREDS + ("exact",)}
-                red = {p: avg([-r["dmse_best"] for r in v]) for p, v in one.items()}
-                rpf = {p: avg([r["red_per_flop_best"] for r in v]) for p, v in one.items()}
-                st = [r for r in rows if r["kind"] == "stale" and r["variant"] == "i"
-                      and r["width"] == w and r["d_out"] == d and r["layer"] == l]
-                for p in ("gated", "mlp"):
-                    if gcos[p] is None:
-                        out.append({"width": w, "d_out": d, "layer": l, "pred": p, "status": "infeasible"})
-                        continue
-                    # seed-averaged staleness curve -> horizon
-                    curve = {}
-                    for k in STALE_KS:
-                        vals = [s["curve"].get(str(k), {}).get(f"cos_{p}") for s in st]
-                        if all(v is not None for v in vals) and vals:
-                            curve[str(k)] = {f"cos_{p}": sum(vals) / len(vals)}
-                    hz = horizon(curve, p) if "0" in curve else None
-                    nbe = {b: avg([r["n_be"] for r in rows if r["kind"] == "breakeven" and r["pred"] == p
-                                   and r["basis"] == b and r["width"] == w and r["d_out"] == d
-                                   and r["layer"] == l]) for b in ("fit_flops", "fit_flops_grid")}
+    for grp in groups_in(rows):
+        G = [r for r in rows if group_of(r.get("config", "")) == grp]
+        info = parse_name(grp + "_s0")
+        for l in gate_layers(grp):
+            def get(kind, **kw):
+                return [r for r in G if r["kind"] == kind and r.get("layer") == l
+                        and all(r.get(k) == v for k, v in kw.items())]
+            if not get("grad", n_p=256):
+                continue
+            gcos = {p: avg([r["cos"]["median"] for r in get("grad", n=16, pred=p, n_p=256)]) for p in PREDS}
+            one = {p: get("onestep", n=16, pred=p, n_p=256) for p in PREDS + ("exact",)}
+            red = {p: avg([-r["dmse_best"] for r in v]) for p, v in one.items()}
+            rpf = {p: avg([r["red_per_flop_best"] for r in v]) for p, v in one.items()}
+            st = get("stale", variant="i")
+            for p in ("gated", "mlp"):
+                base = {"group": grp, "width": info["width"], "d_out": info["d_out"], "layer": l, "pred": p}
+                if gcos[p] is None:
+                    out.append({**base, "status": "infeasible"})
+                    continue
+                curve = {}
+                for k in STALE_KS:   # seed-averaged staleness curve -> horizon
+                    vals = [s["curve"].get(str(k), {}).get(f"cos_{p}") for s in st]
+                    if vals and all(v is not None for v in vals):
+                        curve[str(k)] = {f"cos_{p}": sum(vals) / len(vals)}
+                hz = horizon(curve, p) if "0" in curve else None
+                nbe = {b: avg([r["n_be"] for r in get("breakeven", pred=p, basis=b)])
+                       for b in ("fit_flops", "fit_flops_grid")}
 
-                    def crit_d(nb):
-                        # horizon censored at 400 (cosine never fell below 90%) is NOT a failure:
-                        # if N_be > 400 the outcome is unknown ("censored"), not False.
-                        if hz is None or nb is None:
-                            return None
-                        if hz["censored"]:
-                            return True if nb <= STALE_KS[-1] else "censored"
-                        return nb < hz["horizon"]
-                    out.append({
-                        "width": w, "d_out": d, "layer": l, "pred": p,
-                        "gcos16": gcos[p], "gcos16_ridge": gcos["ridge"], "gcos16_dfa": gcos["dfa"],
-                        "a": gcos[p] >= max(gcos["ridge"], gcos["dfa"]) + 0.1,
-                        "red_best": red[p], "red_best_exact": red["exact"],
-                        "b": red[p] is not None and red["exact"] > 0 and red[p] >= 0.5 * red["exact"],
-                        "rpf": rpf[p], "rpf_exact": rpf["exact"], "c": rpf[p] > rpf["exact"],
-                        "n_be": nbe["fit_flops"], "n_be_grid": nbe["fit_flops_grid"],
-                        "horizon": hz, "d": crit_d(nbe["fit_flops"]), "d_grid": crit_d(nbe["fit_flops_grid"])})
+                def crit_d(nb):
+                    # horizon censored at 400 (cosine never fell below 90%) is NOT a failure:
+                    # if N_be > 400 the outcome is unknown ("censored"), not False.
+                    if hz is None or nb is None:
+                        return None
+                    if hz["censored"]:
+                        return True if nb <= STALE_KS[-1] else "censored"
+                    return nb < hz["horizon"]
+                out.append({**base,
+                            "gcos16": gcos[p], "gcos16_ridge": gcos["ridge"], "gcos16_dfa": gcos["dfa"],
+                            "a": gcos[p] >= max(gcos["ridge"], gcos["dfa"]) + 0.1,
+                            "red_best": red[p], "red_best_exact": red["exact"],
+                            "b": red[p] is not None and red["exact"] > 0 and red[p] >= 0.5 * red["exact"],
+                            "rpf": rpf[p], "rpf_exact": rpf["exact"], "c": rpf[p] > rpf["exact"],
+                            "n_be": nbe["fit_flops"], "n_be_grid": nbe["fit_flops_grid"],
+                            "horizon": hz, "d": crit_d(nbe["fit_flops"]), "d_grid": crit_d(nbe["fit_flops_grid"])})
     return out
+
+
+def compare(paths):
+    """Side-by-side per group and layer: ridge vs gated vs MLP gradient cosine (n=16), gated−ridge margin,
+    Jacobian variability, and Gate 1 (a)–(d) counts."""
+    print(f"{'group':<22} {'l':>2} | {'ridge':>6} {'gated':>6} {'g−r':>6} {'mlp':>6} | {'jac_var':>7} | "
+          f"gated a b c d       | mlp a b c d")
+    for path in paths:
+        summ = json.loads(Path(path).read_text())
+        rows = summ["rows"]
+        gate = gate1(rows)
+        jv = summ.get("linearizability", [])
+        for grp in groups_in(rows):
+            margins, ridges = [], []
+            for l in gate_layers(grp):
+                gg = {r["pred"]: r for r in gate if r["group"] == grp and r["layer"] == l}
+                if "gated" not in gg or "gcos16" not in gg["gated"]:
+                    continue
+                j = [r["jac_var"]["median"] for r in jv if group_of(r["config"]) == grp and r["layer"] == l]
+                jvs = f"{sum(j) / len(j):7.3f}" if j else "    n/a"
+                ga, m = gg["gated"], gg["mlp"]
+                margins.append(ga["gcos16"] - ga["gcos16_ridge"]); ridges.append(ga["gcos16_ridge"])
+                f = lambda g: " ".join(("Y" if g[c] is True else "c" if g[c] == "censored" else "n")  # noqa: E731
+                                       for c in ("a", "b", "c", "d"))
+                print(f"{grp:<22} {l:>2} | {ga['gcos16_ridge']:6.3f} {ga['gcos16']:6.3f} "
+                      f"{ga['gcos16'] - ga['gcos16_ridge']:+6.3f} {m.get('gcos16', float('nan')):6.3f} | {jvs} | "
+                      f"gated {f(ga)}  | mlp {f(m) if 'gcos16' in m else 'infeasible'}")
+            if ridges:
+                print(f"{'  mean over layers':<22}    | {sum(ridges) / len(ridges):6.3f} {'':>6} "
+                      f"{sum(margins) / len(margins):+6.3f}")
 
 
 def main():
@@ -642,9 +799,32 @@ def main():
     ap.add_argument("--configs", nargs="+", default=CONFIGS)
     ap.add_argument("--tag", default="m3_credit")
     ap.add_argument("--plot_from", default=None, help="only make plots/tables from a summary JSON")
+    ap.add_argument("--eta_min_exp", type=float, default=-3.0,
+                    help="one-step η grid lower bound 10^x (default −3 = pre-registered; sensitivity only)")
+    ap.add_argument("--compare", nargs="+", default=None, help="side-by-side Gate 1 summary of JSONs")
+    ap.add_argument("--additions", nargs=4, default=None, metavar=("HARD", "HARD_EXT", "CONTROL", "M3"),
+                    help="M3b review additions (items 1, 3, 4) -> results/summaries/m3b_additions.json")
+    ap.add_argument("--select_gain", action="store_true", help="M3b: apply the §7 #35 gain rule, then exit")
     ap.add_argument("--linearizability", default=None,
                     help="add the linearizability check to this summary JSON (in place), then exit")
     args = ap.parse_args()
+    if args.additions:
+        additions(*args.additions)
+        return
+    if args.compare:
+        compare(args.compare)
+        return
+    if args.select_gain:   # §7 #35 pre-registered rule
+        rows = [r for g in (1.0, 2.0, 3.0, 4.0, 6.0) for r in linear_r2(rungs=(4,), d_outs=(16,), gain=g)]
+        chosen = next((g for g in (2.0, 3.0, 4.0, 6.0)
+                       if all(r["r2_pre"] <= 0.6 and r["r2_post"] <= 0.6 for r in rows if r["teacher_gain"] == g)),
+                      None)
+        for r in rows:
+            print(f"  gain {r['teacher_gain']:g} seed {r['seed']}: R² pre {r['r2_pre']:.3f}  post {r['r2_post']:.3f}")
+        print(f"chosen gain (smallest in {{2,3,4,6}} with R² ≤ 0.6 pre and post, both seeds): {chosen}")
+        out = REPO_ROOT / "results" / "summaries" / "m3b_gain_selection.json"
+        out.write_text(json.dumps({"rule": "§7 #35", "rows": rows, "chosen_gain": chosen}, indent=1) + "\n")
+        return
     if args.linearizability:
         summary = update_with_linearizability(Path(args.linearizability))
         print_linearizability(summary)
@@ -652,15 +832,22 @@ def main():
     if args.plot_from:
         summary = json.loads(Path(args.plot_from).read_text())
         rows, plots = summary["rows"], REPO_ROOT / "results" / "plots"
-        plot_vs_layer(rows, "credit", None, plots / "m3_credit_cos_vs_layer.png", "median credit cosine")
-        plot_vs_layer(rows, "grad", 16, plots / "m3_grad_cos_vs_layer_n16.png", "median grad cosine (n=16)")
-        plot_vs_layer(rows, "grad", 256, plots / "m3_grad_cos_vs_layer_n256.png", "median grad cosine (n=256)")
-        plot_staleness(rows, summary["gate1"], plots / "m3_staleness.png")
-        plot_sweep(rows, plots / "m3_probe_sweep.png")
+        summary["gate1"] = gate1(rows)
+        pre = Path(args.plot_from).stem.replace("_credit", "")          # m3 or m3b
+        plot_vs_layer(rows, "credit", None, plots / f"{pre}_credit_cos_vs_layer.png", "median credit cosine")
+        plot_vs_layer(rows, "grad", 16, plots / f"{pre}_grad_cos_vs_layer_n16.png", "median grad cosine (n=16)")
+        plot_vs_layer(rows, "grad", 256, plots / f"{pre}_grad_cos_vs_layer_n256.png", "median grad cosine (n=256)")
+        plot_staleness(rows, summary["gate1"], plots / f"{pre}_staleness.png")
+        if any(r.get("config") == SWEEP_CONFIG for r in rows):
+            plot_sweep(rows, plots / f"{pre}_probe_sweep.png")
         print_tables(summary)
         if "linearizability" in summary:
             print_linearizability(summary)
         return
+    global ETAS
+    if args.eta_min_exp != -3.0:   # sensitivity check: extend the one-step η grid downward
+        ETAS = [10.0 ** (k / 2) for k in range(int(2 * args.eta_min_exp), 5)]
+        print(f"one-step η grid (sensitivity): {ETAS[0]:.0e} .. {ETAS[-1]:.0e}, {len(ETAS)} values")
     all_rows, timing = [], {}
     for name in args.configs:
         with CudaTimer(DEV) as t:

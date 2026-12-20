@@ -77,6 +77,9 @@ def train_adam_plateau(model: nn.Module, batches, val_x, val_y, pcfg, logger=Non
     `plateau_tol` (relative). Cap at `max_steps`. Returns a summary dict.
     """
     opt = torch.optim.Adam(model.parameters(), lr=pcfg.lr)
+    decay_frac = getattr(pcfg, "decay_frac", 0.0)
+    use_plateau = getattr(pcfg, "use_plateau", 1)
+    decay_start = int(round((1 - decay_frac) * pcfg.max_steps))
     hist = []          # (step, val_mse)
     train_acc, n_acc = None, 0  # summed on device; read only at eval steps (no per-step sync)
     stop_reason = "max_steps"
@@ -93,7 +96,7 @@ def train_adam_plateau(model: nn.Module, batches, val_x, val_y, pcfg, logger=Non
             if not math.isfinite(v):
                 stop_reason = "non_finite"
                 break
-            if step >= pcfg.plateau_window:
+            if use_plateau and step >= pcfg.plateau_window:
                 cut = step - pcfg.plateau_window
                 best_before = min(m for s, m in hist if s <= cut)
                 best_recent = min(m for s, m in hist if s > cut)
@@ -102,6 +105,10 @@ def train_adam_plateau(model: nn.Module, batches, val_x, val_y, pcfg, logger=Non
                     break
             if step >= pcfg.max_steps:
                 break
+        if decay_frac > 0 and step >= decay_start:   # cosine decay lr -> lr_final over the final steps
+            frac = (step - decay_start) / max(pcfg.max_steps - decay_start, 1)
+            for grp in opt.param_groups:
+                grp["lr"] = pcfg.lr_final + 0.5 * (pcfg.lr - pcfg.lr_final) * (1 + math.cos(math.pi * frac))
         x, y = next(batches)
         y_hat = model(x)
         loss = l_mean(y_hat, y)

@@ -28,6 +28,7 @@ class TaskConfig:  # §3.3
     n_retention_pairs: int = 2048 # per unshifted component; reporting only (like the test set)
     teacher_hidden_f: int = 32    # hidden width of f_k (§7 #12)
     teacher_hidden_gh: int = 64   # hidden width of g and h (§7 #12)
+    teacher_gain: float = 1.0     # tanh(gain·(W1 z + b1)) in every teacher MLP (§7 #35); 1 = original
     seed: int = 0
 
 
@@ -46,6 +47,9 @@ class PretrainConfig:  # Milestone 2 (choices from the approved M2 plan)
     plateau_tol: float = 0.01
     max_steps: int = 30_000
     chunk_batches: int = 100      # batches generated per CPU chunk
+    decay_frac: float = 0.0       # >0: cosine lr decay to lr_final over the final decay_frac of max_steps (§7 #36)
+    lr_final: float = 1e-5
+    use_plateau: int = 1          # 0: fixed-length schedule (plateau rule off)
 
 
 @dataclass
