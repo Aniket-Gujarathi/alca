@@ -128,6 +128,7 @@ The post-shift task may be harder for this architecture than the pre-shift one, 
 - **Pre-registered fallback:** if arm A at its best lr is censored at T_max on any seed of the M5 single-config run, set τ = 1.5 × MSE_post_ref for all arms and for the controller, and report it. [§7 #17]
 - `steps_to_recover` = the first post-shift step at which post-shift **validation** MSE ≤ τ, sustained for 3 consecutive evaluations (evaluate at post-shift steps 0, 25, 50, …); it is the step of the first of those 3 evaluations. Censored if not reached within `T_max`. Report the final-test MSE at that step, or at `T_max` for censored runs. [§7 #16]
 - Evaluation passes are diagnostics and are not counted as learning cost; all arms use the same evaluation schedule.
+- **M5 and later: superseded by gap-closure recovery levels [§7 #44].** τ = 1.2 × MSE_post_ref was unreachable for full backprop within T_max in every setting.
 
 ---
 
@@ -494,3 +495,33 @@ These decisions resolve the issues raised in the M0 review. Sections marked `[§
     - All probe, fit, inference, backward and update costs are charged as usual (§M4 ledger).
     - Reported alongside E-lin and D on both rung 3 and the hard config. (§M5)
 42. **Batch-exact gradients are noise-dominated on the hard config.** The batch-16 exact gradient has cosine 0.13–0.73 with the 2,048-sample exact gradient (#37). Gate 1 cosines measured against batch-exact therefore understate denoising predictors there. End-to-end learning FLOPs-to-recover in M5 is the deciding metric. (§M5)
+
+### J. M5 plan decisions (approved 2026-12-20, before any M5 sweep)
+43. **M5 protocol.**
+    - **Settings:** rung 3 w512/d16 (main), hard config (rung 4, L = 8, g = 3), and w512/d1 for the E-gate ablation; seeds 0–2 each (seed 2 pretrained with the setting's recipe; one substitution with seed 3 allowed if it fails the ≤ 5% criterion, disclosed). T_pre = 500, T_max = 5000, n = 16, M = 1024, n_p = 256, ρ_sel = 0.8, k_max = 2.
+    - **Arms:** A, B, C (oracle; restricted at L = 8), D, D-once (single initial selection probe, no periodic re-probing), E-lin, E-dfa, E-hybrid (#41), F1, F2; E-lin refresh variants (adaptive = E-lin; fixed I ∈ {50, 150, 500, 1500}; once); k_max = 3 for D and E-lin on rung 3 only; E-gate (all 3 fit lrs charged) on w512/d1 with A, D and E-lin; a no-update reference run. Updates use the online batch only (no replay); the buffer feeds probes and fits only.
+    - **Controller:** log(batch MSE) > μ + 3σ; μ, σ² from 100 warm-up batches, then EMA (β = 0.99) while off, exceeding batch not absorbed. Gate off when the batch-MSE EMA (β = 0.9, reset at gate-on) ≤ τ for 50 consecutive steps, then 100-batch re-warm-up with no triggers. Probe trigger: first probe after n_p samples since gate-on; adaptive refresh on a stall (least-squares slope of the EMA over W = 100 steps ≥ 0 while EMA > τ, ≥ W steps after the last probe) or after 500 steps. D uses the same trigger; D-once and E-lin-once probe once ever.
+    - **E-hybrid scoring:** median gradient cosine over 32 batches of 16 drawn from the 51 held-out probe samples; E-lin selection costs.
+    - **τ fallback:** applied separately per setting, each judged by its own arm A.
+    - **lr grid:** start {10^−2.5, 10^−2, 10^−1.5}, §7 #26 extension; each lr on all 3 seeds; score = (number censored, median FLOPs-to-recover, mean final val MSE).
+    - **Diagnostics (excluded cost):** fresh-fit credit quality measured immediately after each probe, before any further parameter update; traces every 25 steps; fit error and staleness reported separately.
+    - **Verification:** every arm's per-step FlopCounterMode count equals the shared forward plus its ledger charges, and its backward equals its expected backward only (A/B full; C, D, F1, F2, E-hybrid partial; E-lin, E-dfa, E-gate none).
+    - **Gate 2 sanity checks** (stop on failure): A recovers; no-update run does not recover; equal observations across arms; ledger = FlopCounterMode with expected backward only; false triggers and detection delay reported. **Diagnostic expectations** (unexpected results are reported, not treated as bugs): C ≤ D in cost; E-lin fresh-fit cosine within ±0.1 of M3's k = 0 ridge cosine; cosine decline when two layers are updated together.
+    - **Hypothesis criteria** (per main setting and, per #44, per recovery level q; X* = best of B, D, D-once, F1, F2 by median FLOPs-to-reach): support needs E-lin or E-hybrid to recover on all seeds, median FLOPs-to-recover ≤ 0.5 × X*'s and lower on every seed, normalised R_A, R_C at recovery ≤ max(1.25 × X*'s, X*'s + 0.02), and (E-lin) ≤ E-dfa's / 1.5 or E-dfa censored on ≥ 2 seeds, (E-hybrid) ridge used on ≥ 1 layer in ≥ 2 seeds. Against: neither beats X*'s median, or both fail to recover on ≥ 2 seeds where X* recovers. Otherwise inconclusive.
+    - M7 stays required (#39).
+
+44. **Gap-closure recovery** (decided after the pre-sweep benchmark, before any sweep). On seed 0, arm A at its best lr ended 7–8× above τ = 1.2 × MSE_post_ref in all three settings (r3 0.0106 vs 0.00124; hard 0.222 vs 0.0284; d1 0.0157 vs 0.0021), so the §3.4 τ and its 1.5× fallback (#17) are replaced for M5 onward:
+    - **Level q:** recovered when validation MSE ≤ MSE_ref + (1 − q)(MSE_t0 − MSE_ref), sustained for 3 consecutive evaluations (first of the 3, as #16). MSE_ref = the reference run's best val MSE (#28); MSE_t0 = the checkpoint's post-shift val MSE at t0. Both are per seed, offline calibration.
+    - **Report** FLOPs-to-reach (with breakdown, steps, test MSE, retention) for every arm at q ∈ {0.5, 0.8, 0.9}.
+    - **Controller τ** (gate-off rule and stall trigger; disclosed offline knowledge, #1) = the q = 0.9 level, the strictest, so no gated arm stops updating before the levels are measured. (Implementation choice, reported.)
+    - **lr tuning per q:** the same grid runs are scored separately at each q, score = (number censored, median FLOPs-to-reach, mean final val MSE; diverged = +∞); the grid extends (#26) while the best lr at any q is at an edge, up to 5 values. Each arm's lr is chosen per q.
+    - **Verdict per q, not one main q:** the #43 support / against / inconclusive criteria are applied separately at each q, with X* = the best deployable gated exact arm at that q among B, D, D-once, F1, F2. The result is stated as "supported up to q = X".
+    - **Interpretation, written before running:** q = 0.5 tests efficiency; q = 0.8 and 0.9 test whether selective updates can fully recover at all. If the selective exact arms (D, D-once, F1, F2) are also censored at a q, that is reported as a spatial-sparsity plateau, not a credit-assignment failure.
+    - **Secondary view:** validation MSE against cumulative learning FLOPs for all arms (seed median and spread).
+    - **Diverged runs** (non-finite val MSE) are censored at every q; the run stops at divergence. The lr grid extends downward per #26.
+    - **Note:** the M2 rung-3 checkpoints were not fully converged: the r3 seed-0 reference ends below the checkpoint's pre-shift MSE (0.00103 vs 0.00246). This affects all arms equally; no rerun.
+45. **M5 amendments from the plan review** (missing from #43):
+    - **Primary E variants:** E-lin = adaptive refresh. Only adaptive E-lin and E-hybrid count for support / against; the fixed-interval and once (never-refresh) variants are analysis only.
+    - **Confirmation seeds:** after tuning on seeds 0–2, freeze each arm's lr (per q) and run E-lin (adaptive), E-hybrid, E-dfa and X* on fresh seeds 3–4 in both main settings (pretrained with the same recipes, ≤ 5% check). Support additionally requires criteria 1–2 (recovery on all seeds; median FLOPs-to-reach ≤ 0.5 × X*'s and lower on every seed) to hold on seeds 3–4. The two seed groups are reported separately.
+    - **E-hybrid logging:** per-layer threshold decisions (cosine, qualifies, ridge / exact) at every probe, and how often each layer's assignment flips between probes.
+
